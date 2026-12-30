@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boston by Sight</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@500;700;800&family=Funnel+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:#000;font-family:'Funnel Sans',system-ui,sans-serif}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid #000;outline-offset:3px}
+header{background:#8fd3ff;padding:28px clamp(16px,3vw,40px) 32px;border-bottom:3px solid #000}
+h1{margin:0 0 20px;font:800 clamp(34px,5.4vw,76px)/.98 'Funnel Display',system-ui,sans-serif;letter-spacing:-.045em}
+form{display:flex;gap:0;max-width:760px}
+#q{flex:1;min-width:0;height:60px;padding:0 20px;border:3px solid #000;border-radius:0;background:#fff;font-size:21px}
+form button{height:60px;padding:0 26px;border:3px solid #000;border-left:0;background:#000;color:#fff;font-weight:600;font-size:18px}
+.try{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;margin-top:14px;font-size:17px}
+.try button{min-height:40px;padding:0;border:0;background:none;text-decoration:underline;text-underline-offset:4px}
+main{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);align-items:start}
+#left{padding:22px clamp(16px,3vw,40px) 48px}
+#note{margin:0 0 18px;min-height:27px;font-size:18px}
+#results{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:26px 18px;margin:0;padding:0;list-style:none}
+.pic{display:block;width:100%;padding:0;border:0;background:#e9e9e9}
+.pic img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover}
+li.on .pic{outline:5px solid #ff4b33;outline-offset:0}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px}
+.credit{font-size:14px;line-height:1.35}
+.marks{display:flex;gap:4px;flex:none}
+.marks button{min-width:44px;min-height:40px;padding:0 10px;border:2px solid #000;background:#fff;font-size:15px;font-weight:600}
+.marks button[aria-pressed=true]{background:#000;color:#fff}
+#map{position:sticky;top:0;height:100vh;border-left:3px solid #000;background:#eee;z-index:0}
+.pin{display:grid;place-items:center;border:2px solid #fff;border-radius:50%;background:#2a0f8a;color:#fff;font:600 13px 'Funnel Sans',system-ui,sans-serif}
+.pin.on{background:#ff4b33;color:#000;border-color:#000}
+@media (max-width:820px){main{grid-template-columns:minmax(0,1fr)}#map{position:relative;grid-row:1;height:44vh;border-left:0;border-bottom:3px solid #000}}
+</style>
+</head>
+<body>
+<header>
+<h1>What do you want to see in Boston?</h1>
+<form id="form" role="search"><input id="q" name="q" maxlength="200" autocomplete="off" aria-label="What do you want to see?" placeholder="murals"><button>Search</button></form>
+<div class="try"><span>Try</span><button type="button">murals</button><button type="button">old brick with ivy</button><button type="button">a street full of trees</button><button type="button">outdoor tables</button></div>
+</header>
+<main>
+<section id="left" aria-label="Results"><p id="note" aria-live="polite">Pick something to look for.</p><ol id="results"></ol></section>
+<div id="map" role="region" aria-label="Map of the results"></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const CHECKED = 10; // the search is judged on its top 10
+const map = L.map('map').setView([42.3555, -71.07], 13);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(map);
+const pins = L.layerGroup().addTo(map);
+let latest = 0;
+
+const make = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+
+function show(items, i, scroll) {
+  items.forEach((item, j) => {
+    item.li.classList.toggle('on', i === j);
+    item.pin.getElement()?.classList.toggle('on', i === j);
+    item.pin.setZIndexOffset(i === j ? 1000 : 0);
+  });
+  if (scroll) items[i].li.scrollIntoView({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+}
+
+function card(result, i, query, items, progress) {
+  const when = result.captured_at ? new Date(result.captured_at).toLocaleDateString('en-US', { month: 'short', year: 'numeric' }) : '';
+  const link = make('a', { href: 'https://www.mapillary.com/app/?pKey=' + encodeURIComponent(result.id), target: '_blank', rel: 'noopener', textContent: (result.creator || 'Mapillary') + (when ? ', ' + when : '') });
+  const pic = make('button', { type: 'button', className: 'pic' }, make('img', { src: '/photo/' + encodeURIComponent(result.id), loading: 'lazy', alt: `Result ${i + 1} for ${query}` }));
+  pic.onclick = () => { show(items, i); map.panTo([result.lat, result.lng]); };
+  const row = make('div', { className: 'row' }, make('span', { className: 'credit' }, `${i + 1}. Photo: `, link));
+  if (i < CHECKED) {
+    const buttons = [[true, 'Yes'], [false, 'No']].map(([value, text]) => {
+      const button = make('button', { type: 'button', textContent: text });
+      button.setAttribute('aria-label', `${text}, photo ${i + 1} ${value ? 'shows' : "doesn't show"} ${query}`);
+      button.onclick = async () => {
+        const correct = result.correct === value ? null : value;
+        const reply = await fetch('/api/label', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, id: result.id, correct }) }).catch(() => null);
+        if (!reply?.ok) { $('note').textContent = "That mark wasn't saved. Is the program still running?"; return; }
+        result.correct = correct; paint(); progress();
+      };
+      return [value, button];
+    });
+    const paint = () => buttons.forEach(([value, button]) => button.setAttribute('aria-pressed', String(result.correct === value)));
+    paint();
+    row.append(make('div', { className: 'marks' }, ...buttons.map(([, button]) => button)));
+  }
+  return make('li', {}, pic, row);
+}
+
+async function search(words) {
+  const query = words.trim();
+  if (!query) { $('note').textContent = 'Type something to look for first.'; $('q').focus(); return; }
+  const mine = ++latest;
+  $('note').textContent = 'Looking...';
+  let data;
+  try {
+    const reply = await fetch('/api/search?q=' + encodeURIComponent(query));
+    if (!reply.ok) throw new Error();
+    data = await reply.json();
+  } catch {
+    if (mine === latest) $('note').textContent = "The search didn't answer. Check that the program is still running, then try again.";
+    return;
+  }
+  if (mine !== latest) return; // a newer search has started
+  history.replaceState(null, '', '?q=' + encodeURIComponent(data.query));
+  const items = [];
+  const progress = () => {
+    const top = data.results.slice(0, CHECKED), done = top.filter((r) => r.correct !== null), right = top.filter((r) => r.correct);
+    $('note').textContent = `The best matches among ${data.total.toLocaleString()} photos. ` + (done.length === top.length ? `${right.length} of the top ${top.length} are right.` : `Does each of the top ${top.length} show it? ${done.length} checked.`);
+  };
+  pins.clearLayers();
+  data.results.forEach((result, i) => {
+    const pin = L.marker([result.lat, result.lng], { icon: L.divIcon({ className: 'pin', html: String(i + 1), iconSize: [28, 28] }), alt: `Result ${i + 1}` }).addTo(pins);
+    pin.on('click', () => show(items, i, true));
+    items.push({ pin, li: card(result, i, data.query, items, progress) });
+  });
+  $('results').replaceChildren(...items.map((item) => item.li));
+  if (items.length) map.fitBounds(L.latLngBounds(data.results.map((r) => [r.lat, r.lng])).pad(0.1), { maxZoom: 17 });
+  progress();
+}
+
+$('form').onsubmit = (event) => { event.preventDefault(); search($('q').value); };
+document.querySelectorAll('.try button').forEach((button) => { button.onclick = () => { $('q').value = button.textContent; search(button.textContent); }; });
+const first = new URLSearchParams(location.search).get('q');
+if (first) { $('q').value = first; search(first); }
+</script>
+</body>
+</html>
