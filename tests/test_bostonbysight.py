@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from bostonbysight import mapillary
-from bostonbysight.areas import AREAS, quarters
+from bostonbysight.areas import AREAS, pieces, quarters
 from bostonbysight.cli import build, token
 from bostonbysight.mapillary import Mapillary, MapillaryError, Photo
 from bostonbysight.score import report, score
@@ -16,6 +16,7 @@ from bostonbysight.store import Store
 from bostonbysight.thin import thin
 
 BOX = AREAS["back-bay"]
+SMALL = (-71.0820, 42.3490, -71.0800, 42.3510)
 
 
 def photo(id="1", lng=-71.08, lat=42.35, captured_at=1, heading=0.0, **more):
@@ -83,16 +84,42 @@ def test_corrected_places_win_and_missing_details_are_fine():
 
 
 def test_busy_answers_are_tried_again():
-    answers = iter([httpx.Response(429), httpx.Response(500), httpx.Response(200, json={"data": [raw("1")]})])
+    answers = iter([httpx.Response(429), httpx.Response(200, json={"data": [raw("1")]})])
     source = Mapillary("t", httpx.MockTransport(lambda _: next(answers)), wait=0)
-    assert [p.id for p in source.photos(BOX)] == ["1"]
+    assert [p.id for p in source.photos(SMALL)] == ["1"]
 
 
-@pytest.mark.parametrize(("status", "words"), [(401, "didn't accept the token"), (503, "4 tries")])
-def test_problems_say_what_to_do(status, words):
-    source = Mapillary("t", httpx.MockTransport(lambda _: httpx.Response(status)), wait=0)
+@pytest.mark.parametrize("too_long", ["error", "silence"])
+def test_boxes_that_take_too_long_are_split(too_long):
+    def answer(request):
+        w, s, e, n = map(float, request.url.params["bbox"].split(","))
+        if e - w > 0.0011:
+            if too_long == "silence":
+                raise httpx.ReadTimeout("slow")
+            return httpx.Response(500, json={"error": {"message": "Please reduce the amount of data you're asking for"}})
+        return httpx.Response(200, json={"data": [raw(f"{w},{s}")]})
+
+    steps = []
+    source = Mapillary("t", httpx.MockTransport(answer), wait=0)
+    found = list(source.photos(SMALL, progress=lambda done, total: steps.append((done, total))))
+    assert len(found) == 4
+    assert steps[0] == (0, 1) and steps[-1] == (5, 5)
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "words"),
+    [
+        (401, "", "didn't accept the token"),
+        (400, "Invalid OAuth access token", "didn't accept the token"),
+        (400, "Bad bbox", "Bad bbox"),
+        (503, "", "isn't answering"),
+        (500, "Timeout", "isn't answering"),
+    ],
+)
+def test_problems_say_what_to_do(status, message, words):
+    broken = httpx.MockTransport(lambda _: httpx.Response(status, json={"error": {"message": message}}))
     with pytest.raises(MapillaryError, match=words):
-        list(source.photos(BOX))
+        list(Mapillary("t", broken, wait=0).photos(BOX))
 
 
 def test_the_token_is_read_from_the_env_file(tmp_path, monkeypatch):
@@ -111,6 +138,13 @@ def test_every_area_is_a_small_enough_box_around_boston():
         assert -71.2 < west < east < -70.95 and 42.2 < south < north < 42.45
         assert (east - west) * (north - south) < 0.01  # Mapillary's limit
     assert len(quarters(BOX)) == 4
+
+
+def test_a_grid_covers_the_whole_box():
+    grid = pieces(BOX, 0.0025)
+    assert len(grid) == 8 * 4
+    assert (grid[0][:2], grid[-1][2:]) == (pytest.approx(BOX[:2]), pytest.approx(BOX[2:]))
+    assert sum((e - w) * (n - s) for w, s, e, n in grid) == pytest.approx((BOX[2] - BOX[0]) * (BOX[3] - BOX[1]))
 
 
 def test_thinning_keeps_the_newest_photo_of_each_view():

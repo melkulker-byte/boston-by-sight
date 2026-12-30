@@ -1,5 +1,7 @@
 """The parts of the city that can be searched, as (west, south, east, north) boxes."""
 
+import math
+
 Box = tuple[float, float, float, float]
 
 AREAS: dict[str, Box] = {
@@ -25,3 +27,13 @@ def quarters(box: Box) -> list[Box]:
     west, south, east, north = box
     x, y = (west + east) / 2, (south + north) / 2
     return [(west, south, x, y), (x, south, east, y), (west, y, x, north), (x, y, east, north)]
+
+
+def pieces(box: Box, size: float) -> list[Box]:
+    """Cuts a box into a grid of boxes no larger than size, in degrees."""
+    west, south, east, north = box
+    across, up = (max(1, math.ceil(length / size - 1e-9)) for length in (east - west, north - south))
+    x, y = (east - west) / across, (north - south) / up
+    return [
+        (west + i * x, south + j * y, west + (i + 1) * x, south + (j + 1) * y) for j in range(up) for i in range(across)
+    ]
