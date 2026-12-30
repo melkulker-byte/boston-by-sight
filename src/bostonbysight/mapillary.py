@@ -1,20 +1,29 @@
 """Reads street photos from Mapillary (https://www.mapillary.com/developer/api-documentation)."""
 
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import httpx
 
-from .areas import Box, quarters
+from .areas import Box, pieces, quarters
 
 API = "https://graph.mapillary.com"
 LIMIT = 2000  # the most photos Mapillary returns at once
+PIECE = 0.0025  # degrees, about 200 m. Mapillary gives up after 30 seconds, so big boxes in busy streets fail
+SMALLEST = 0.0002
+AT_ONCE = 8
+GIVE_UP = 24  # failures in a row, with nothing working in between
 FIELDS = "id,geometry,computed_geometry,captured_at,compass_angle,computed_compass_angle,is_pano,creator"
 
 
 class MapillaryError(Exception):
     """A problem the person running this can fix, in words they can act on."""
+
+
+class NoAnswer(MapillaryError):
+    """Mapillary couldn't answer. For a box, that most likely means it holds too many photos."""
 
 
 @dataclass(frozen=True)
@@ -56,27 +65,53 @@ class Mapillary:
             raise MapillaryError("No Mapillary token found. Copy .env.example to .env and paste your token into it.")
         self._wait = wait
         self._api = httpx.Client(
-            base_url=API, headers={"Authorization": f"OAuth {token}"}, timeout=60, transport=transport
+            base_url=API, headers={"Authorization": f"OAuth {token}"}, timeout=40, transport=transport
         )
         # Photos come from a different server, which must never see the token.
         self._files = httpx.Client(timeout=60, transport=transport, follow_redirects=True)
 
-    def photos(self, box: Box, thumb: str = "thumb_256_url") -> Iterator[Photo]:
-        """Every photo in the box. Where there are too many for one answer, it asks for smaller boxes."""
-        yield from self._photos(box, thumb, set())
+    def photos(
+        self, box: Box, thumb: str = "thumb_256_url", progress: Callable[[int, int], None] = lambda done, total: None
+    ) -> Iterator[Photo]:
+        """Every photo in the box. It asks for many small boxes at once, and splits the ones that hold too much."""
+        seen: set[str] = set()
+        failures = 0
+        pool = ThreadPoolExecutor(AT_ONCE)
+        waiting = {pool.submit(self._ask, part, thumb): part for part in pieces(box, PIECE)}
+        done, total = 0, len(waiting)
+        try:
+            progress(done, total)
+            while waiting:
+                # The short timeout lets Ctrl+C through on Windows.
+                finished, _ = wait(waiting, timeout=1, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    part = waiting.pop(future)
+                    can_split = part[2] - part[0] > SMALLEST
+                    try:
+                        found = future.result()
+                        failures = 0
+                    except NoAnswer as error:
+                        failures += 1
+                        if failures >= GIVE_UP or not can_split:
+                            raise MapillaryError(f"Mapillary isn't answering ({error}). Try again in a few minutes.") from None
+                        found = None
+                    done += 1
+                    if can_split and (found is None or len(found) >= LIMIT):
+                        waiting |= {pool.submit(self._ask, smaller, thumb): smaller for smaller in quarters(part)}
+                        total += 4
+                    else:
+                        for raw in found or []:
+                            photo = parse(raw, thumb)
+                            if photo and photo.id not in seen:
+                                seen.add(photo.id)
+                                yield photo
+                    progress(done, total)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
-    def _photos(self, box: Box, thumb: str, seen: set[str]) -> Iterator[Photo]:
+    def _ask(self, box: Box, thumb: str) -> list[dict]:
         params = {"bbox": ",".join(f"{v:.6f}" for v in box), "fields": f"{FIELDS},{thumb}", "limit": LIMIT}
-        found = self._get(self._api, "/images", params).json().get("data", [])
-        if len(found) >= LIMIT and box[2] - box[0] > 0.0002:
-            for part in quarters(box):
-                yield from self._photos(part, thumb, seen)
-            return
-        for raw in found:
-            photo = parse(raw, thumb)
-            if photo and photo.id not in seen:
-                seen.add(photo.id)
-                yield photo
+        return self._get(self._api, "/images", params, tries=2).json().get("data", [])
 
     def thumb_url(self, photo_id: str, thumb: str = "thumb_1024_url") -> str:
         return self._get(self._api, f"/{photo_id}", {"fields": thumb}).json().get(thumb, "")
@@ -84,21 +119,39 @@ class Mapillary:
     def download(self, url: str) -> bytes:
         return self._get(self._files, url).content
 
-    def _get(self, client: httpx.Client, url: str, params: dict | None = None) -> httpx.Response:
+    def _get(self, client: httpx.Client, url: str, params: dict | None = None, tries: int = 4) -> httpx.Response:
         problem = ""
-        for attempt in range(4):
+        for attempt in range(tries):
             if attempt:
                 time.sleep(self._wait * 2**attempt)
             try:
                 response = client.get(url, params=params)
+            except httpx.TimeoutException:
+                raise NoAnswer("it took too long") from None
             except httpx.TransportError as error:
                 problem = type(error).__name__
                 continue
-            if response.status_code in (401, 403) and client is self._api:
-                raise MapillaryError("Mapillary didn't accept the token. Check MAPILLARY_TOKEN in .env.")
+            if client is self._api:
+                error = _error(response)
+                # Mapillary reports its own timeouts with different statuses, so the message matters more.
+                if "timeout" in error.lower() or "reduce the amount" in error.lower():
+                    raise NoAnswer("it took too long")
+                if response.status_code in (401, 403) or "access token" in error.lower():
+                    raise MapillaryError("Mapillary didn't accept the token. Check MAPILLARY_TOKEN in .env.")
+                if response.status_code == 400:
+                    raise MapillaryError(f"Mapillary refused the request: {error or 'it gave no reason'}")
             if response.status_code == 429 or response.status_code >= 500:
                 problem = f"error {response.status_code}"
                 continue
             response.raise_for_status()
             return response
-        raise MapillaryError(f"Mapillary didn't answer after 4 tries ({problem}). Wait a few minutes and run it again.")
+        raise NoAnswer(f"{problem} after {tries} tries")
+
+
+def _error(response: httpx.Response) -> str:
+    if response.is_success:
+        return ""
+    try:
+        return str(response.json()["error"]["message"])
+    except (ValueError, KeyError, TypeError):
+        return ""

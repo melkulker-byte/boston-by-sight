@@ -25,10 +25,20 @@ def token() -> str:
     return ""
 
 
+def show_progress(area: str):
+    """Rewrites one line, so that a slow answer never looks like a stuck program."""
+
+    def show(done: int, total: int) -> None:
+        line = f"{area}: checked {done} of {total} pieces" if done < total else ""
+        print(f"\r{line:<60}", end="" if line else "\r", file=sys.stderr, flush=True)
+
+    return show
+
+
 def coverage(source: Mapillary, areas: list[str]) -> None:
     print(f"{'Area':<16}{'Photos':>9}{'360 photos':>12}{'Worth keeping':>15}")
     for area in areas:
-        photos = list(source.photos(AREAS[area]))
+        photos = list(source.photos(AREAS[area], progress=show_progress(area)))
         flat = [p for p in photos if not p.is_pano]
         print(f"{area:<16}{len(photos):>9,}{len(photos) - len(flat):>12,}{len(thin(flat)):>15,}", flush=True)
 
@@ -38,7 +48,7 @@ def build(source: Mapillary, store: Store, model: Model, area: str, limit: int |
     store.use_model(model.name)
     print(f"Looking for photos in {area}...", flush=True)
     # 360-degree photos are stretched flat, which the model hasn't learned to read. Skipped for now.
-    wanted = thin(p for p in source.photos(AREAS[area], thumb) if not p.is_pano)
+    wanted = thin(p for p in source.photos(AREAS[area], thumb, show_progress(area)) if not p.is_pano)
     have = store.ids()
     todo = [p for p in wanted if p.id not in have and p.thumb_url][:limit]
     print(f"{len(wanted):,} photos worth keeping, {len(todo):,} to do now", flush=True)
