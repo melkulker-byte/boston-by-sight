@@ -1,0 +1,84 @@
+"""The search page, for use on your own computer. Only this computer can reach it."""
+
+import json
+from functools import lru_cache
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
+from threading import Lock
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+
+from .mapillary import Mapillary, MapillaryError
+from .search import Search
+from .store import Store
+
+MAX_QUERY = 200
+
+
+def make_server(search: Search, store: Store, source: Mapillary, port: int) -> ThreadingHTTPServer:
+    page = (files("bostonbysight") / "web" / "index.html").read_bytes()
+    lock = Lock()  # the model and the database take one request at a time
+    known = {photo["id"] for photo in search.photos}
+
+    @lru_cache(maxsize=2000)
+    def photo_file(photo_id: str) -> bytes:
+        return source.download(source.thumb_url(photo_id))
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            url = urlsplit(self.path)
+            if url.path == "/":
+                self._send(page, "text/html; charset=utf-8")
+            elif url.path == "/api/search":
+                query = " ".join(parse_qs(url.query).get("q", [""])[0].split())[:MAX_QUERY].lower()
+                with lock:
+                    results = search.find(query) if query else []
+                    marks = store.labels().get(query, {})
+                self._json({"query": query, "total": len(search.photos),
+                            "results": [{**r, "correct": marks.get(r["id"])} for r in results]})
+            elif url.path.startswith("/photo/") and (photo_id := url.path.removeprefix("/photo/")) in known:
+                try:
+                    self._send(photo_file(photo_id), "image/jpeg", cache=True)
+                except (MapillaryError, httpx.HTTPError):
+                    self.send_error(HTTPStatus.BAD_GATEWAY)
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+        def do_POST(self) -> None:
+            # Asking for JSON stops other websites from quietly sending labels here.
+            if self.path != "/api/label" or self.headers.get_content_type() != "application/json":
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            try:
+                body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 10_000)))
+                query, photo_id, correct = body["query"], body["id"], body["correct"]
+                if not (isinstance(query, str) and query and photo_id in known and correct in (True, False, None)):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                return self.send_error(HTTPStatus.BAD_REQUEST)
+            with lock:
+                store.label(query, photo_id, correct)
+            self._json({"ok": True})
+
+        def _json(self, value: object) -> None:
+            self._send(json.dumps(value).encode(), "application/json")
+
+        def _send(self, body: bytes, kind: str, cache: bool = False) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=86400" if cache else "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def serve(search: Search, store: Store, source: Mapillary, port: int) -> None:
+    server = make_server(search, store, source, port)
+    print(f"{len(search.photos):,} photos ready. Open http://localhost:{port} (Ctrl+C to stop)", flush=True)
+    server.serve_forever()
