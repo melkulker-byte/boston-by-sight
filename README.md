@@ -36,9 +36,10 @@ The first `build` also downloads the model, about 600 MB. You can stop `build` a
 | --- | --- |
 | `sight coverage [area ...]` | Counts the photos, the 360 photos, and the ones worth keeping |
 | `sight build AREA` | Adds an area. `--size 1024` uses sharper photos and is slower |
+| `sight add-model` | Shows the same photos to a second model, for the blind test |
 | `sight find WORDS` | Searches without the page |
 | `sight serve` | Opens the search page |
-| `sight score` | Shows how often the top 10 results are right |
+| `sight score` | Shows how often the top 10 results are right, for both models if there are two |
 | `pytest` | Runs the tests |
 
 The 15 areas, 10 in Boston, 3 in Cambridge and 2 in Somerville, are in `src/bostonbysight/areas.py`.
@@ -47,6 +48,26 @@ The 15 areas, 10 in Boston, 3 in Cambridge and 2 in Somerville, are in `src/bost
 
 Search for something, then press Yes or No on each of the first 10 photos. Once all 10 are marked, `sight score` counts that search. Do this for many different searches, including ones you expect to fail.
 
+## Which model is better?
+
+A newer model, SigLIP 2, may find better photos. To test it on the photos you already have:
+
+```powershell
+pip install -e .[dev]    # once, if you set this up before the blind test existed
+sight add-model
+sight serve              # then open http://localhost:8000/compare
+```
+
+The first `add-model` downloads the model, about 1.5 GB, and then every photo again. You can stop it and run it again to carry on. If you built your photos with `--size 1024`, use the same here, so that both models see equally sharp photos.
+
+The blind test mixes both top 10s and doesn't say which model found what. Mark every photo Yes or No, and both scores appear. `sight score` shows both averages over the same finished searches.
+
+- One mark counts for both models, on both pages, and your old marks count too. But a photo you marked on the normal page is one that today's model found, so for a truly blind test, start with words you haven't marked yet.
+- Only photos that both models have are compared. If one can't be downloaded any more, it is left out for both, and the page says how many.
+- After adding more photos with `build`, run `sight add-model` again.
+
+In [Immich's tests](https://docs.immich.app/features/searching) SigLIP 2 scored 85% and today's model 78%, but not on Boston streets.
+
 ## How it works
 
 | File | Job |
@@ -54,6 +75,7 @@ Search for something, then press Yes or No on each of the first 10 photos. Once 
 | `mapillary.py` | Asks Mapillary for photos, and for smaller boxes where there are too many |
 | `thin.py` | Keeps the newest photo for each spot and direction |
 | `model.py` | Turns photos and words into vectors |
+| `compare.py` | Mixes two models' results for the blind test |
 | `store.py` | Saves vectors, places and marks in one SQLite file. It doesn't save the photos |
 | `search.py` | Finds the closest photos. This is the simple baseline to beat |
 | `score.py` | Measures the results |

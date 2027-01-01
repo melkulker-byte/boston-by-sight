@@ -1,16 +1,20 @@
 import argparse
 import os
 import sys
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import httpx
+
 from .areas import AREAS
-from .mapillary import Mapillary, MapillaryError, Photo
-from .model import DEFAULT, Clip, Model
+from .mapillary import Mapillary, MapillaryError, NoAnswer, Photo, Refused
+from .model import DEFAULT, SECOND, Clip, Model
 from .store import Store
 from .thin import thin
 
 BATCH = 32
+NO_PHOTOS = "There are no photos yet. Start with: sight build back-bay --limit 500"
 
 
 def token() -> str:
@@ -54,23 +58,63 @@ def build(source: Mapillary, store: Store, model: Model, area: str, limit: int |
     print(f"{len(wanted):,} photos worth keeping, {len(todo):,} to do now", flush=True)
 
     done = 0
-    with ThreadPoolExecutor(8) as pool:
-        for start in range(0, len(todo), BATCH):
-            batch = todo[start : start + BATCH]
-            good = [(p, file) for p, file in zip(batch, pool.map(lambda p: _download(source, p), batch), strict=True) if file]
-            if good:
-                photos, files = zip(*good, strict=True)
-                store.add(area, photos, model.photos(files))
-                done += len(good)
-            print(f"\r{done:,} of {len(todo):,}", end="", flush=True)
+    for photos, files in _batches(todo, lambda p: _download(source, p)):
+        if photos:
+            store.add(area, photos, model.photos(files))
+            done += len(photos)
+        print(f"\r{done:,} of {len(todo):,}", end="", flush=True)
     print(f"\nAdded {done:,} photos." + (f" {len(todo) - done:,} couldn't be downloaded." if done < len(todo) else ""))
     return done
 
 
+def add_model(source: Mapillary, store: Store, model: Model, thumb: str) -> int:
+    """Shows the photos already in the store to a second model. Like build, it can be stopped and started again."""
+    if model.name == store.main_model():
+        raise ValueError(f"These photos already use {model.name}, so there is nothing to compare it with.")
+    have = store.other_ids(model.name)
+    photos = store.ids()
+    todo = sorted(photos - have)
+    print(f"{len(photos):,} photos here, {len(todo):,} to do now", flush=True)
+
+    unanswered: list[str] = []  # in a row, with nothing working in between
+
+    def fetch(photo_id: str) -> bytes | None:
+        try:
+            url = source.thumb_url(photo_id, thumb)
+            file = source.download(url) if url else None
+        except NoAnswer:
+            unanswered.append(photo_id)
+            return None
+        except (Refused, httpx.HTTPStatusError):
+            file = None
+        unanswered.clear()
+        return file
+
+    done = 0
+    for ids, files in _batches(todo, fetch):
+        if ids:
+            store.add_other(model.name, ids, model.photos(files))
+            done += len(ids)
+        print(f"\r{done:,} of {len(todo):,}", end="", flush=True)
+        if len(unanswered) >= BATCH:
+            raise MapillaryError("\nMapillary isn't answering. Check your internet, then run the same command again to carry on.")
+    print(f"\nThe second model now has {len(have) + done:,} of {len(photos):,} photos.")
+    if done < len(todo):
+        print(f"{len(todo) - done:,} couldn't be downloaded. The blind test leaves them out for both models.")
+    return done
+
+
+def _batches(todo: list, fetch: Callable[..., bytes | None]) -> Iterator[tuple[list, list[bytes]]]:
+    """Downloads a few at a time, and gives back the ones that worked with their files."""
+    with ThreadPoolExecutor(8) as pool:
+        for start in range(0, len(todo), BATCH):
+            batch = todo[start : start + BATCH]
+            good = [(item, file) for item, file in zip(batch, pool.map(fetch, batch), strict=True) if file]
+            yield [item for item, _ in good], [file for _, file in good]
+
+
 def _download(source: Mapillary, photo: Photo) -> bytes | None:
     """One broken photo shouldn't stop the other thousands."""
-    import httpx
-
     try:
         return source.download(photo.thumb_url)
     except (MapillaryError, httpx.HTTPStatusError):
@@ -89,6 +133,8 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("area", choices=AREAS)
     b.add_argument("--limit", type=int, help="stop after this many photos")
     b.add_argument("--size", choices=["256", "1024"], default="256", help="photo width; 1024 is slower and sharper")
+    a = commands.add_parser("add-model", help="show the same photos to a second model, for the blind test")
+    a.add_argument("--size", choices=["256", "1024"], default="256", help="photo width; use the same as for build")
     f = commands.add_parser("find", help="search from the command line")
     f.add_argument("words", nargs="+")
     s = commands.add_parser("serve", help="open the search page")
@@ -103,25 +149,40 @@ def main(argv: list[str] | None = None) -> None:
             coverage(Mapillary(token()), args.areas or list(AREAS))
         elif args.command == "build":
             build(Mapillary(token()), Store(args.data), Clip(args.model), args.area, args.limit, f"thumb_{args.size}_url")
+        elif args.command == "add-model":
+            store = Store(args.data)
+            if not store.ids():
+                sys.exit(NO_PHOTOS)
+            add_model(Mapillary(token()), store, Clip(SECOND), f"thumb_{args.size}_url")
+            print("To compare the two models, run: sight serve, then open http://localhost:8000/compare")
         else:
+            from .compare import Comparison
             from .search import Search
 
             store = Store(args.data)
-            search = Search(store, Clip(args.model))
+            model = Clip(args.model)
+            search = Search(store, model)
             if not search.photos:
-                sys.exit("There are no photos yet. Start with: sight build back-bay --limit 500")
+                sys.exit(NO_PHOTOS)
             if args.command == "find":
                 for photo in search.find(" ".join(args.words), 10):
                     print(f"{photo['score']:.3f}  https://www.mapillary.com/app/?pKey={photo['id']}")
-            elif args.command == "score":
-                from .score import report, score
+                return
+            # Two models are slow to load, so the second one waits until it's needed.
+            comparison = Comparison(store, model, Clip(SECOND)) if store.other_ids(SECOND) else None
+            if args.command == "score":
+                from .score import report, report_both, score
 
                 print(report(score(search, store.labels())))
+                if comparison:
+                    print("\n" + report_both(comparison, store.labels()))
             else:
                 from .server import serve
 
-                serve(search, store, Mapillary(token()), args.port)
+                serve(search, store, Mapillary(token()), args.port, comparison)
     except (MapillaryError, ValueError) as error:
         sys.exit(str(error))
+    except ImportError as error:
+        sys.exit(f"{error}\nA package is missing. Run this first: pip install -e .[dev]")
     except KeyboardInterrupt:
         sys.exit("\nStopped. Run the same command again to carry on.")

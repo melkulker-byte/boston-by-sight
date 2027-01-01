@@ -14,6 +14,10 @@ create table if not exists photos (
   captured_at integer not null, heading real not null, creator text not null,
   vector blob not null
 );
+create table if not exists other_vectors (
+  model text not null, photo_id text not null, vector blob not null,
+  primary key (model, photo_id)
+);
 create table if not exists about (key text primary key, value text not null);
 create table if not exists labels (
   query text not null, photo_id text not null, correct integer not null,
@@ -30,12 +34,16 @@ class Store:
         self._db.executescript(SCHEMA)
 
     def use_model(self, name: str) -> None:
-        """Vectors from different models can't be compared, so a store only ever holds one model's."""
-        row = self._db.execute("select value from about where key = 'model'").fetchone()
-        if row and row[0] != name:
-            raise ValueError(f"This data was made with {row[0]}, not {name}. Use another --data file for {name}.")
+        """Vectors from different models can't be compared, so the photos table only ever holds the main model's."""
+        main = self.main_model()
+        if main and main != name:
+            raise ValueError(f"This data was made with {main}, not {name}. Use another --data file for {name}.")
         with self._db:
             self._db.execute("insert or ignore into about values ('model', ?)", (name,))
+
+    def main_model(self) -> str | None:
+        row = self._db.execute("select value from about where key = 'model'").fetchone()
+        return row[0] if row else None
 
     def ids(self) -> set[str]:
         return {row[0] for row in self._db.execute("select id from photos")}
@@ -56,6 +64,19 @@ class Store:
         if not rows:
             return photos, np.zeros((0, 0), np.float32)
         return photos, np.stack([np.frombuffer(row[-1], np.float16) for row in rows]).astype(np.float32)
+
+    def other_ids(self, model: str) -> set[str]:
+        return {row[0] for row in self._db.execute("select photo_id from other_vectors where model = ?", (model,))}
+
+    def add_other(self, model: str, ids: Iterable[str], vectors: np.ndarray) -> None:
+        """Saves a second model's vectors beside the main ones, for photos that are already here."""
+        rows = [(model, id, vector.astype(np.float16).tobytes()) for id, vector in zip(ids, vectors, strict=True)]
+        with self._db:
+            self._db.executemany("insert or replace into other_vectors values (?, ?, ?)", rows)
+
+    def other_vectors(self, model: str) -> dict[str, np.ndarray]:
+        rows = self._db.execute("select photo_id, vector from other_vectors where model = ?", (model,))
+        return {id: np.frombuffer(vector, np.float16).astype(np.float32) for id, vector in rows}
 
     def label(self, query: str, photo_id: str, correct: bool | None) -> None:
         with self._db:
