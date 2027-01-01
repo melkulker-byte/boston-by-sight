@@ -2,6 +2,8 @@
 
 Search Boston's streets by what you want to see. Type "murals" or "old brick with ivy" and get real street photos on a map.
 
+When you can see what you want but can't name it, press **More like this** under any result. You get the photos that look most like that one, and your browser's Back button returns to your search.
+
 There are no tags behind it. An image model (CLIP) turns every photo into a vector, turns your words into the same kind of vector, and finds the closest photos.
 
 **Next:** better results, then walking routes past the best matches.
@@ -40,13 +42,13 @@ The first `build` also downloads the model, about 600 MB. You can stop `build` a
 | `sight find WORDS` | Searches without the page |
 | `sight serve` | Opens the search page |
 | `sight score` | Shows how often the top 10 results are right, for both models if there are two |
-| `pytest` | Runs the tests |
+| `pytest` | Runs the tests. The browser test is skipped until you run `playwright install --only-shell chromium` once |
 
 The 15 areas, 10 in Boston, 3 in Cambridge and 2 in Somerville, are in `src/bostonbysight/areas.py`.
 
 ## Is it any good?
 
-Search for something, then press Yes or No on each of the first 10 photos. Once all 10 are marked, `sight score` counts that search. Do this for many different searches, including ones you expect to fail.
+Search for something, then press Yes or No on each of the first 10 photos. Once all 10 are marked, `sight score` counts that search. More like this has no Yes or No, because a mark is about words. Do this for many different searches, including ones you expect to fail.
 
 ## Which model is better?
 
@@ -77,7 +79,7 @@ In [Immich's tests](https://docs.immich.app/features/searching) SigLIP 2 scored 
 | `model.py` | Turns photos and words into vectors |
 | `compare.py` | Mixes two models' results for the blind test |
 | `store.py` | Saves vectors, places and marks in one SQLite file. It doesn't save the photos |
-| `search.py` | Finds the closest photos. This is the simple baseline to beat |
+| `search.py` | Finds the photos closest to some words, or to another photo. This is the simple baseline to beat |
 | `score.py` | Measures the results |
 | `server.py`, `web/` | The search page, which only your own computer can reach |
 
