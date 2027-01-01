@@ -1,6 +1,7 @@
 """Keeps what the search needs: each photo's place, date, author and vector. Not the photos themselves."""
 
 import sqlite3
+import time
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -19,6 +20,11 @@ create table if not exists other_vectors (
   primary key (model, photo_id)
 );
 create table if not exists about (key text primary key, value text not null);
+create table if not exists lists (area text primary key, made_at real not null);
+create table if not exists waiting (
+  id text primary key, area text not null, lng real not null, lat real not null,
+  captured_at integer not null, heading real not null, creator text not null
+);
 create table if not exists labels (
   query text not null, photo_id text not null, correct integer not null,
   primary key (query, photo_id)
@@ -55,6 +61,33 @@ class Store:
         ]
         with self._db:
             self._db.executemany("insert or replace into photos values (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            self._db.executemany("delete from waiting where id = ?", [row[:1] for row in rows])
+
+    def save_list(self, area: str, photos: Iterable[Photo]) -> None:
+        """Remembers which photos an area still needs. A photo that is here, or waits for another area, stays there."""
+        have = self.ids()
+        rows = [(p.id, area, p.lng, p.lat, p.captured_at, p.heading, p.creator) for p in photos if p.id not in have]
+        with self._db:
+            self._db.execute("delete from waiting where area = ?", (area,))
+            self._db.executemany("insert or ignore into waiting values (?, ?, ?, ?, ?, ?, ?)", rows)
+            self._db.execute("insert or replace into lists values (?, ?)", (area, time.time()))
+
+    def waiting(self, area: str) -> list[Photo]:
+        """In the order they were listed."""
+        rows = self._db.execute(
+            "select id, lng, lat, captured_at, heading, creator from waiting where area = ? order by rowid", (area,)
+        )
+        return [Photo(*row[:5], is_pano=False, creator=row[5]) for row in rows]
+
+    def counts(self) -> dict[str, int]:
+        """How many photos each area has."""
+        return dict(self._db.execute("select area, count(*) from photos group by area"))
+
+    def to_go(self, days: float | None = None) -> dict[str, int]:
+        """How many photos each listed area still needs. With days, only areas listed that recently."""
+        since = 0 if days is None else time.time() - days * 86_400
+        query = "select area, (select count(*) from waiting where area = lists.area) from lists where made_at >= ?"
+        return dict(self._db.execute(query, (since,)))
 
     def load(self) -> tuple[list[dict], np.ndarray]:
         """All photos, and their vectors as one matrix with a row for each photo."""

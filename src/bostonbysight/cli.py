@@ -6,10 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
+import numpy as np
 
 from .areas import AREAS
 from .mapillary import Mapillary, MapillaryError, NoAnswer, Photo, Refused
-from .model import DEFAULT, SECOND, Clip, Model
+from .model import DEFAULT, SECOND, Clip, Model, Unreadable
 from .store import Store
 from .thin import thin
 
@@ -29,11 +30,11 @@ def token() -> str:
     return ""
 
 
-def show_progress(area: str):
+def show_progress(area: str, verb: str = "checked", things: str = "pieces"):
     """Rewrites one line, so that a slow answer never looks like a stuck program."""
 
     def show(done: int, total: int) -> None:
-        line = f"{area}: checked {done} of {total} pieces" if done < total else ""
+        line = f"{area}: {verb} {done:,} of {total:,} {things}" if done < total else ""
         print(f"\r{line:<60}", end="" if line else "\r", file=sys.stderr, flush=True)
 
     return show
@@ -58,12 +59,12 @@ def build(source: Mapillary, store: Store, model: Model, area: str, limit: int |
     print(f"{len(wanted):,} photos worth keeping, {len(todo):,} to do now", flush=True)
 
     done = 0
-    for photos, files in _batches(todo, lambda p: _download(source, p)):
+    for _, photos, vectors in batches(todo, lambda p: _download(source, p), model):
         if photos:
-            store.add(area, photos, model.photos(files))
+            store.add(area, photos, vectors)
             done += len(photos)
         print(f"\r{done:,} of {len(todo):,}", end="", flush=True)
-    print(f"\nAdded {done:,} photos." + (f" {len(todo) - done:,} couldn't be downloaded." if done < len(todo) else ""))
+    print(f"\nAdded {done:,} photos." + (f" {len(todo) - done:,} couldn't be downloaded or read." if done < len(todo) else ""))
     return done
 
 
@@ -76,41 +77,64 @@ def add_model(source: Mapillary, store: Store, model: Model, thumb: str) -> int:
     todo = sorted(photos - have)
     print(f"{len(photos):,} photos here, {len(todo):,} to do now", flush=True)
 
-    unanswered: list[str] = []  # in a row, with nothing working in between
-
-    def fetch(photo_id: str) -> bytes | None:
-        try:
-            url = source.thumb_url(photo_id, thumb)
-            file = source.download(url) if url else None
-        except NoAnswer:
-            unanswered.append(photo_id)
-            return None
-        except (Refused, httpx.HTTPStatusError):
-            file = None
-        unanswered.clear()
-        return file
-
+    fetch = Fetch(source, thumb)
     done = 0
-    for ids, files in _batches(todo, fetch):
+    for _, ids, vectors in batches(todo, fetch, model):
         if ids:
-            store.add_other(model.name, ids, model.photos(files))
+            store.add_other(model.name, ids, vectors)
             done += len(ids)
         print(f"\r{done:,} of {len(todo):,}", end="", flush=True)
-        if len(unanswered) >= BATCH:
+        if fetch.silence():
             raise MapillaryError("\nMapillary isn't answering. Check your internet, then run the same command again to carry on.")
     print(f"\nThe second model now has {len(have) + done:,} of {len(photos):,} photos.")
     if done < len(todo):
-        print(f"{len(todo) - done:,} couldn't be downloaded. The blind test leaves them out for both models.")
+        print(f"{len(todo) - done:,} couldn't be downloaded or read. The blind test leaves them out for both models.")
     return done
 
 
-def _batches(todo: list, fetch: Callable[..., bytes | None]) -> Iterator[tuple[list, list[bytes]]]:
-    """Downloads a few at a time, and gives back the ones that worked with their files."""
+class Fetch:
+    """Downloads photos by their id, and notices when Mapillary stops answering."""
+
+    def __init__(self, source: Mapillary, thumb: str):
+        self._source, self._thumb = source, thumb
+        self._unanswered: list[str] = []  # in a row, with nothing working in between
+
+    def __call__(self, photo_id: str) -> bytes | None:
+        try:
+            url = self._source.thumb_url(photo_id, self._thumb)
+            file = self._source.download(url) if url else None
+        except NoAnswer:
+            self._unanswered.append(photo_id)
+            return None
+        except (Refused, httpx.HTTPStatusError):
+            file = None
+        self._unanswered.clear()
+        return file
+
+    def silence(self) -> bool:
+        return len(self._unanswered) >= BATCH
+
+
+def batches(todo: list, fetch: Callable[..., bytes | None], model: Model) -> Iterator[tuple[list, list, np.ndarray]]:
+    """Downloads a few at a time, and gives back what it tried, what worked, and the vectors of what worked."""
     with ThreadPoolExecutor(8) as pool:
         for start in range(0, len(todo), BATCH):
             batch = todo[start : start + BATCH]
             good = [(item, file) for item, file in zip(batch, pool.map(fetch, batch), strict=True) if file]
-            yield [item for item, _ in good], [file for _, file in good]
+            yield batch, *_look(model, good)
+
+
+def _look(model: Model, good: list[tuple[object, bytes]]) -> tuple[list, np.ndarray]:
+    """One file that isn't a picture shouldn't cost the others in its batch."""
+    if not good:
+        return [], np.zeros((0, 0), np.float32)
+    try:
+        return [item for item, _ in good], model.photos([file for _, file in good])
+    except Unreadable:
+        if len(good) == 1:
+            return [], np.zeros((0, 0), np.float32)
+    worked = [found for one in good if (found := _look(model, [one]))[0]]
+    return [items[0] for items, _ in worked], np.array([vectors[0] for _, vectors in worked])
 
 
 def _download(source: Mapillary, photo: Photo) -> bytes | None:
@@ -133,6 +157,8 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("area", choices=AREAS)
     b.add_argument("--limit", type=int, help="stop after this many photos")
     b.add_argument("--size", choices=["256", "1024"], default="256", help="photo width; 1024 is slower and sharper")
+    e = commands.add_parser("build-all", help="add every area, a fair share of each first. Made to run overnight")
+    e.add_argument("--size", choices=["256", "1024"], default="256", help="photo width; use the same as for build")
     a = commands.add_parser("add-model", help="show the same photos to a second model, for the blind test")
     a.add_argument("--size", choices=["256", "1024"], default="256", help="photo width; use the same as for build")
     f = commands.add_parser("find", help="search from the command line")
@@ -149,6 +175,12 @@ def main(argv: list[str] | None = None) -> None:
             coverage(Mapillary(token()), args.areas or list(AREAS))
         elif args.command == "build":
             build(Mapillary(token()), Store(args.data), Clip(args.model), args.area, args.limit, f"thumb_{args.size}_url")
+        elif args.command == "build-all":
+            from .city import Night
+
+            source = Mapillary(token())
+            source.answers()  # so that a bad token shows before the slow part
+            Night(source, Store(args.data), Clip(args.model), f"thumb_{args.size}_url").run()
         elif args.command == "add-model":
             store = Store(args.data)
             if not store.ids():

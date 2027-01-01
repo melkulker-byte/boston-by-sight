@@ -23,6 +23,11 @@ AREAS: dict[str, Box] = {
 }
 
 
+def title(area: str) -> str:
+    """The name as people write it, like "Back Bay" for back-bay."""
+    return area.replace("-", " ").title()
+
+
 def quarters(box: Box) -> list[Box]:
     west, south, east, north = box
     x, y = (west + east) / 2, (south + north) / 2

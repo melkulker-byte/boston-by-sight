@@ -10,12 +10,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from .areas import title
 from .compare import Comparison
 from .mapillary import Mapillary, MapillaryError
 from .search import Search
 from .store import Store
 
 MAX_QUERY = 200
+NOT_HERE = "None of your photos are from the neighborhood in this address. Pick another one above."
 
 
 def make_server(
@@ -35,18 +37,26 @@ def make_server(
             if url.path in ("/", "/compare"):
                 self._send(page, "text/html; charset=utf-8")
             elif url.path == "/api/search":
-                query = self._query(url.query)
+                query, area = self._query(url.query), self._area(url.query)
+                if area and area not in search.areas:
+                    return self._json({"problem": NOT_HERE})
                 with lock:
-                    results = search.find(query) if query else []
+                    results = search.find(query, area=area) if query else []
                     marks = store.labels().get(query, {})
-                self._json({"query": query, "total": len(search.photos),
+                self._json({"query": query, **self._where(area),
                             "results": [{**r, "correct": marks.get(r["id"])} for r in results]})
             elif url.path == "/api/like":
+                area = self._area(url.query)
+                if area and area not in search.areas:
+                    return self._json({"problem": NOT_HERE})
                 start = known.get(parse_qs(url.query).get("id", [""])[0])
                 if not start:
                     return self._json({"problem": "The photo in this address isn't among your photos. Pick something to look for instead."})
                 # No marks here: a mark says whether a photo shows some words, and this search has none.
-                self._json({"start": start, "total": len(search.photos), "results": search.like(start["id"])})
+                self._json({"start": start, **self._where(area), "results": search.like(start["id"], area=area)})
+            elif url.path == "/api/areas":
+                areas = [{"id": area, "name": title(area), "count": count} for area, count in search.areas.items()]
+                self._json({"total": len(search.photos), "areas": areas})
             elif url.path == "/api/compare":
                 query = self._query(url.query)
                 if not comparison:
@@ -79,6 +89,13 @@ def make_server(
 
         def _query(self, text: str) -> str:
             return " ".join(parse_qs(text).get("q", [""])[0].split())[:MAX_QUERY].lower()
+
+        def _area(self, text: str) -> str:
+            return parse_qs(text).get("area", [""])[0]
+
+        def _where(self, area: str) -> dict:
+            """What was searched, in the words and numbers of the page's note."""
+            return {"area": title(area), "total": search.areas[area] if area else len(search.photos)}
 
         def _json(self, value: object) -> None:
             self._send(json.dumps(value).encode(), "application/json")

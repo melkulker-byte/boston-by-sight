@@ -30,6 +30,10 @@ class Refused(MapillaryError):
     """Mapillary said no to this one request. For a single photo, that most likely means it was deleted."""
 
 
+class BadToken(MapillaryError):
+    """Nothing will work until the token is fixed, so there is no point in trying again."""
+
+
 @dataclass(frozen=True)
 class Photo:
     id: str
@@ -113,6 +117,16 @@ class Mapillary:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
+    def answers(self) -> bool:
+        """Whether Mapillary answers at all, asked with one tiny question. A bad token is still an error."""
+        try:
+            self._get(self._api, "/images", {"bbox": "-71.0801,42.3500,-71.0800,42.3501", "fields": "id", "limit": 1}, tries=1)
+        except Refused:
+            return True
+        except (NoAnswer, httpx.HTTPError):
+            return False
+        return True
+
     def _ask(self, box: Box, thumb: str) -> list[dict]:
         params = {"bbox": ",".join(f"{v:.6f}" for v in box), "fields": f"{FIELDS},{thumb}", "limit": LIMIT}
         return self._get(self._api, "/images", params, tries=2).json().get("data", [])
@@ -140,8 +154,12 @@ class Mapillary:
                 # Mapillary reports its own timeouts with different statuses, so the message matters more.
                 if "timeout" in error.lower() or "reduce the amount" in error.lower():
                     raise NoAnswer("it took too long")
+                # After too many requests, Mapillary sends its login page or a 403, which look like other problems.
+                page = response.status_code < 500 and response.content.lstrip()[:1] == b"<"
+                if page or "request limit" in error.lower():
+                    raise NoAnswer("it wants fewer requests for a while")
                 if response.status_code in (401, 403) or "access token" in error.lower():
-                    raise MapillaryError("Mapillary didn't accept the token. Check MAPILLARY_TOKEN in .env.")
+                    raise BadToken("Mapillary didn't accept the token. Check MAPILLARY_TOKEN in .env.")
                 if response.status_code == 400:
                     raise Refused(f"Mapillary refused the request: {error or 'it gave no reason'}")
             if response.status_code == 429 or response.status_code >= 500:

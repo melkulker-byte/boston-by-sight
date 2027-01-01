@@ -1,3 +1,4 @@
+import io
 import json
 import sqlite3
 import threading
@@ -5,12 +6,15 @@ import threading
 import httpx
 import numpy as np
 import pytest
+from PIL import Image
 
-from bostonbysight import cli, mapillary
+from bostonbysight import city, cli, mapillary
 from bostonbysight.areas import AREAS, pieces, quarters
+from bostonbysight.city import Night
 from bostonbysight.cli import add_model, build, token
 from bostonbysight.compare import Comparison
-from bostonbysight.mapillary import Mapillary, MapillaryError, Photo
+from bostonbysight.mapillary import BadToken, Mapillary, MapillaryError, Photo
+from bostonbysight.model import Unreadable, picture
 from bostonbysight.score import report, report_both, score
 from bostonbysight.search import Search
 from bostonbysight.server import make_server
@@ -188,6 +192,222 @@ def test_building_skips_360_photos_broken_files_and_finished_work():
     assert "/good" not in downloads
 
 
+class PickyModel(FakeModel):
+    """Can't read a file that isn't a picture, like the real one."""
+
+    def photos(self, files):
+        if b"broken" in files:
+            raise Unreadable
+        return super().photos(files)
+
+
+def test_a_file_that_is_not_a_picture_costs_only_itself():
+    def answer(request):
+        if request.url.host != "files.test":
+            return httpx.Response(200, json={"data": [raw(str(i), compass_angle=i * 90) for i in range(4)]})
+        return httpx.Response(200, content=b"broken" if request.url.path == "/2" else b"tree", request=request)
+
+    store = Store(":memory:")
+    assert build(Mapillary("t", httpx.MockTransport(answer)), store, PickyModel(), "back-bay", None, "thumb_256_url") == 3
+    assert store.ids() == {"0", "1", "3"}
+
+
+def test_broken_pictures_are_noticed():
+    file = io.BytesIO()
+    Image.new("RGB", (64, 64), "red").save(file, "JPEG")
+    assert picture(file.getvalue()).size == (64, 64)
+    for broken in (b"", b"<html>", file.getvalue()[:400]):
+        with pytest.raises(Unreadable):
+            picture(broken)
+
+
+# The whole city
+
+
+class FakeCity:
+    """Three areas with 5, 5 and 2 photos. One photo lies where the first two overlap."""
+
+    areas = {"back-bay": (0.0, 0.0, 0.002, 0.002), "north-end": (0.002, 0.0, 0.004, 0.002), "seaport": (0.01, 0.0, 0.012, 0.002)}
+
+    def __init__(self):
+        self.places = {f"b{i}": 0.0001 + i * 0.0003 for i in range(4)} | {"both": 0.002}
+        self.places |= {f"n{i}": 0.0023 + i * 0.0003 for i in range(4)} | {f"s{i}": 0.0103 + i * 0.0003 for i in range(2)}
+        self.lists, self.downloads, self.pauses = [], [], []
+        self.trouble = lambda request: None  # a response to give instead, or None
+        self.source = Mapillary("t", httpx.MockTransport(self.answer), wait=0)
+
+    def answer(self, request):
+        if response := self.trouble(request):
+            return response
+        if request.url.host == "files.test":
+            self.downloads.append(request.url.path[1:])
+            return httpx.Response(200, content=b"mural", request=request)
+        if request.url.path != "/images":
+            return httpx.Response(200, json={"thumb_256_url": f"https://files.test{request.url.path}"})
+        west, _, east, _ = map(float, request.url.params["bbox"].split(","))
+        if west < 0:
+            return httpx.Response(200, json={"data": []})  # only asking whether anyone is there
+        self.lists.append(next(name for name, box in self.areas.items() if box[0] == west))
+        return httpx.Response(200, json={"data": [raw(id, lng, 0.001) for id, lng in self.places.items() if west <= lng <= east]})
+
+    def night(self, store, model=None):
+        return Night(self.source, store, model or FakeModel(), "thumb_256_url", self.pauses.append)
+
+
+@pytest.fixture
+def small_city(monkeypatch):
+    monkeypatch.setattr(city, "AREAS", FakeCity.areas)
+    monkeypatch.setattr(city, "SHARE", 2)
+    monkeypatch.setattr(cli, "BATCH", 2)
+    return FakeCity()
+
+
+def asked_to_list(request):
+    """The area a request lists, or "" for any other request."""
+    west = request.url.params.get("bbox", "-").split(",")[0]
+    return {"0.000000": "back-bay", "0.002000": "north-end", "0.010000": "seaport"}.get(west, "")
+
+
+class StoppedModel(FakeModel):
+    """Works for a few batches, and then someone presses Ctrl+C."""
+
+    def __init__(self, batches):
+        self.left = batches
+
+    def photos(self, files):
+        if not self.left:
+            raise KeyboardInterrupt
+        self.left -= 1
+        return super().photos(files)
+
+
+def test_the_whole_city_stops_halfway_and_finishes(small_city, tmp_path, capsys):
+    path = tmp_path / "photos.db"
+    with pytest.raises(KeyboardInterrupt):
+        small_city.night(Store(path), StoppedModel(4)).run()
+    # Every area had its first share before any had its second, and the fourth batch started the second round.
+    assert Store(path).counts() == {"back-bay": 4, "north-end": 2, "seaport": 2}
+    first = capsys.readouterr().out
+    assert "Added 8 photos" in first and "about 1 minute" in first
+    assert small_city.lists == ["back-bay", "north-end", "seaport"]
+
+    small_city.downloads.clear()
+    small_city.night(Store(path)).run()
+    store = Store(path)
+    assert store.ids() == set(small_city.places)
+    assert store.counts() == {"back-bay": 5, "north-end": 4, "seaport": 2} and set(store.to_go().values()) == {0}
+    # Nothing was listed again, and no finished photo was downloaded again.
+    assert len(small_city.lists) == 3 and len(small_city.downloads) == 3
+    second = capsys.readouterr().out
+    assert "Added 3 photos" in second and "Every area is complete" in second
+
+    small_city.night(store).run()
+    assert len(small_city.lists) == 3 and len(small_city.downloads) == 3
+    assert small_city.pauses == []
+
+
+def test_an_area_that_is_ahead_waits_for_the_others(small_city):
+    store, model = Store(":memory:"), FakeModel()
+    store.use_model(model.name)
+    store.add("back-bay", [photo(f"b{i}") for i in range(4)], model.photos([b"mural"] * 4))
+    with pytest.raises(KeyboardInterrupt):
+        small_city.night(store, StoppedModel(3)).run()
+    assert store.counts() == {"back-bay": 4, "north-end": 4, "seaport": 2}
+
+
+def test_an_old_list_is_made_again(small_city, monkeypatch):
+    store = Store(":memory:")
+    small_city.night(store).run()
+    small_city.places["new"] = 0.0113
+    monkeypatch.setattr(city, "FRESH", 0)
+    small_city.night(store).run()
+    assert "new" in store.ids() and len(small_city.lists) == 6
+
+
+def test_one_bad_area_does_not_end_the_night(small_city, capsys):
+    store = Store(":memory:")
+    small_city.trouble = lambda request: httpx.Response(200, json=["?"]) if asked_to_list(request) == "north-end" else None
+    small_city.night(store).run()
+    assert store.counts() == {"back-bay": 5, "seaport": 2}
+    text = capsys.readouterr().out
+    assert "North End: AttributeError" in text and "leaving it for the next run" in text
+    assert small_city.pauses == [60, 120]
+    small_city.trouble = lambda request: None
+    small_city.night(store).run()
+    assert store.counts()["north-end"] == 4
+
+
+@pytest.mark.parametrize("how", ["no internet", "403", "login page"])
+def test_a_long_silence_is_waited_out(small_city, capsys, how):
+    """Mapillary goes quiet after the first area, and comes back on the third try."""
+    store, quiet = Store(":memory:"), []
+
+    def trouble(request):
+        if asked_to_list(request) == "north-end":
+            quiet.append(1)
+        if len(small_city.pauses) >= 3 or not quiet:
+            return None
+        if how == "no internet":
+            raise httpx.ConnectError("offline")
+        if how == "403":
+            return httpx.Response(403, json={"error": {"message": "(#4) Application request limit reached"}})
+        return httpx.Response(200, text="<!DOCTYPE html><html>Log in</html>", request=request)
+
+    small_city.trouble = trouble
+    small_city.night(store).run()
+    assert small_city.pauses == [60, 120, 300]
+    assert store.ids() == set(small_city.places)
+    text = capsys.readouterr().out
+    assert "Trying again in 5 minutes" in text and "answering again" in text and "error" not in text
+
+
+def test_a_silence_that_never_ends_stops_the_run(small_city, capsys):
+    small_city.trouble = lambda request: httpx.Response(503)
+    with pytest.raises(MapillaryError, match="carry on"):
+        small_city.night(Store(":memory:")).run()
+    assert small_city.pauses == [60 * minutes for minutes in city.WAITS]
+    assert "Neighborhood" in capsys.readouterr().out
+
+
+def test_a_bad_token_stops_at_once(small_city):
+    asked = []
+    small_city.trouble = lambda request: asked.append(1) or httpx.Response(401)
+    with pytest.raises(BadToken, match="didn't accept the token"):
+        small_city.night(Store(":memory:")).run()
+    assert len(asked) == 1 and small_city.pauses == []
+
+
+def test_photos_that_fail_are_tried_once_in_a_run(small_city, capsys):
+    store, asked = Store(":memory:"), []
+
+    def trouble(request):
+        if request.url.path in ("/b0", "/b1", "/b2") and request.url.host != "files.test":
+            asked.append(request.url.path)
+            return httpx.Response(400, json={"error": {"message": "Object does not exist"}})
+
+    small_city.trouble = trouble
+    small_city.night(store).run()
+    assert sorted(asked) == ["/b0", "/b1", "/b2"]
+    assert store.to_go() == {"back-bay": 3, "north-end": 0, "seaport": 0}
+    assert "3 photos couldn't be downloaded" in capsys.readouterr().out
+
+
+def test_build_and_build_all_share_their_work(small_city):
+    store = Store(":memory:")
+    store.save_list("back-bay", [photo("m"), photo("t")])
+    store.add("back-bay", [photo("m")], FakeModel().photos([b"mural"]))
+    assert [p.id for p in store.waiting("back-bay")] == ["t"]
+    store.save_list("north-end", [photo("t"), photo("m"), photo("n")])
+    assert store.to_go() == {"back-bay": 1, "north-end": 1}
+
+
+def test_the_morning_summary_mentions_the_blind_test_when_there_is_one(small_city, capsys):
+    store = Store(":memory:")
+    store.add_other(cli.SECOND, ["x"], np.ones((1, 2)))
+    small_city.night(store).run()
+    assert "sight add-model" in capsys.readouterr().out
+
+
 # Searching
 
 
@@ -206,6 +426,22 @@ def test_more_like_this_skips_only_the_photo_it_started_from():
     assert [r["id"] for r in search.like("m")] == ["m2", "b", "t"]
     assert [r["id"] for r in search.like("m2")] == ["m", "b", "t"]
     assert [r["id"] for r in search.like("m2", 1)] == ["m"]
+
+
+def test_a_search_stays_inside_its_area_and_keeps_the_same_order():
+    store, model = Store(":memory:"), FakeModel()
+    store.use_model(model.name)
+    # The murals are all in Back Bay, so the North End's photos come after the first 30 of an ordinary search.
+    store.add("back-bay", [photo(f"b{i}") for i in range(40)], model.photos([b"mural"] * 40))
+    store.add("north-end", [photo("t"), photo("n1"), photo("n2")], model.photos([b"tree", b"both", b"both"]))
+    search = Search(store, model)
+    assert search.areas == {"back-bay": 40, "north-end": 3}
+    assert {r["area"] for r in search.find("mural")} == {"back-bay"}
+    everywhere = search.find("mural", 43)
+    assert search.find("mural", area="north-end") == [r for r in everywhere if r["area"] == "north-end"]
+    assert [r["id"] for r in search.find("mural", 2, "north-end")] == ["n1", "n2"]
+    assert [r["id"] for r in search.like("n1", 2, "north-end")] == ["n2", "t"]
+    assert [r["id"] for r in search.like("b0", area="north-end")] == ["n1", "n2", "t"]
 
 
 def test_an_empty_store_finds_nothing():
@@ -405,6 +641,15 @@ def test_more_like_this_says_where_it_started_and_leaves_marks_alone(site):
     assert "correct" not in data["results"][0]
     for path in ("/api/like?id=999", "/api/like"):
         assert "isn't among your photos" in site.get(path).json()["problem"]
+
+
+def test_the_page_lists_the_areas_and_searches_one(site):
+    assert site.get("/api/areas").json() == {"total": 3, "areas": [{"id": "back-bay", "name": "Back Bay", "count": 3}]}
+    data = site.get("/api/search", params={"q": "mural", "area": "back-bay"}).json()
+    assert (data["area"], data["total"], len(data["results"])) == ("Back Bay", 3, 3)
+    assert site.get("/api/search", params={"q": "mural"}).json()["area"] == ""
+    for path in ("/api/search?q=mural&area=fenway", "/api/like?id=m&area=fenway"):
+        assert "None of your photos" in site.get(path).json()["problem"]
 
 
 def test_the_page_never_shows_the_token(site):

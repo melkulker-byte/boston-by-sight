@@ -15,6 +15,10 @@ DEFAULT = "ViT-B-32/laion2b_s34b_b79k"
 SECOND = "ViT-B-16-SigLIP2/webli"
 
 
+class Unreadable(Exception):
+    """A file that should be a photo, but isn't one or is damaged."""
+
+
 class Model(Protocol):
     name: str
 
@@ -37,9 +41,7 @@ class Clip:
         self._tokens = open_clip.get_tokenizer(kind)
 
     def photos(self, files: Sequence[bytes]) -> np.ndarray:
-        from PIL import Image
-
-        batch = self._torch.stack([self._prepare(Image.open(io.BytesIO(file)).convert("RGB")) for file in files])
+        batch = self._torch.stack([self._prepare(picture(file)) for file in files])
         with self._torch.inference_mode():
             return _unit(self._model.encode_image(batch.to(self._device)).float().cpu().numpy())
 
@@ -48,6 +50,15 @@ class Clip:
         tokens = self._tokens([f"a photo of {text}"]).to(self._device)
         with self._torch.inference_mode():
             return _unit(self._model.encode_text(tokens).float().cpu().numpy())[0]
+
+
+def picture(file: bytes):
+    from PIL import Image
+
+    try:
+        return Image.open(io.BytesIO(file)).convert("RGB")
+    except Exception as error:  # Pillow has a different one for each way a file can be broken
+        raise Unreadable from error
 
 
 def _unit(vectors: np.ndarray) -> np.ndarray:
