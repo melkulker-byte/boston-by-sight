@@ -31,6 +31,11 @@ def token() -> str:
     return ""
 
 
+def data_file(model: str) -> str:
+    """Each model gets its own file, because vectors from different models can't be compared."""
+    return f"data/{model.replace('/', '-')}.db"
+
+
 def mapillary() -> Mapillary:
     if not (found := token()):
         raise MapillaryError(f"No Mapillary token found. In the project folder, run:\n  {open_env_file()}\nPaste your token into the file and save it.")
@@ -159,7 +164,7 @@ def _download(source: Mapillary, photo: Photo) -> bytes | None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="sight", description="Search Boston's streets by what you want to see.")
-    parser.add_argument("--data", default="data/photos.db", help="where the photo data is kept")
+    parser.add_argument("--data", help="where the photo data is kept. Each model has its own file if left out")
     parser.add_argument("--model", default=DEFAULT, help="an open_clip model, as name/weights")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -168,11 +173,11 @@ def main(argv: list[str] | None = None) -> None:
     b = commands.add_parser("build", help="download and process an area's photos")
     b.add_argument("area", choices=AREAS)
     b.add_argument("--limit", type=int, help="stop after this many photos")
-    b.add_argument("--size", choices=["256", "1024"], default="256", help="photo width; 1024 is slower and sharper")
+    b.add_argument("--size", choices=["256", "1024"], default="1024", help="photo width; 256 is faster, and enough for small models")
     e = commands.add_parser("build-all", help="add every area, a fair share of each first. Made to run overnight")
-    e.add_argument("--size", choices=["256", "1024"], default="256", help="photo width; use the same as for build")
+    e.add_argument("--size", choices=["256", "1024"], default="1024", help="photo width; use the same as for build")
     a = commands.add_parser("add-model", help="show the same photos to a second model, for the blind test")
-    a.add_argument("--size", choices=["256", "1024"], default="256", help="photo width; use the same as for build")
+    a.add_argument("--size", choices=["256", "1024"], default="1024", help="photo width; use the same as for build")
     f = commands.add_parser("find", help="search from the command line")
     f.add_argument("words", nargs="+")
     s = commands.add_parser("serve", help="open the search page")
@@ -186,6 +191,7 @@ def main(argv: list[str] | None = None) -> None:
         if (value := getattr(args, option)) != parser.get_default(option):
             sight += f" --{option} {quoted(value)}"
     first_photos = f"{sight} build back-bay --limit 500"
+    args.data = args.data or data_file(args.model)  # after the lines above, which only repeat what was typed
 
     try:
         empty = not has_photos(args.data)

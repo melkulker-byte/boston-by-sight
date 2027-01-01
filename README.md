@@ -34,7 +34,9 @@ sight build back-bay --limit 500    # download and process photos
 sight serve                         # open the search page at http://localhost:8000
 ```
 
-The first `build` also downloads the model, about 600 MB. You can stop `build` at any time and run it again to carry on.
+The first `build` also downloads the model, about 10 GB. You need a computer with a good graphics chip and plenty of memory (it was set up on a Mac with 32 GB). For a small, fast model, put `--model ViT-B-32/laion2b_s34b_b79k` right after `sight`, every time. Each model keeps its own data file.
+
+You can stop `build` at any time and run it again to carry on.
 
 With no photos yet, the other commands say so and show what to type next, without downloading the model.
 
@@ -58,7 +60,7 @@ Some areas overlap a little. A photo there belongs to just one of them, so the n
 | Command | What it does |
 | --- | --- |
 | `sight coverage [area ...]` | Counts the photos, the 360 photos, and the ones worth keeping |
-| `sight build AREA` | Adds an area. `--size 1024` uses sharper photos and is slower |
+| `sight build AREA` | Adds an area. `--size 256` downloads smaller photos, which is enough for small models |
 | `sight build-all` | Adds every area, a fair share of each first. Takes `--size` too |
 | `sight add-model` | Shows the same photos to a second model, for the blind test |
 | `sight find WORDS` | Searches without the page |
@@ -84,7 +86,7 @@ sight add-model
 sight serve              # then open http://localhost:8000/compare
 ```
 
-The first `add-model` downloads the model, about 1.5 GB, and then every photo again. You can stop it and run it again to carry on. If you built your photos with `--size 1024`, use the same here, so that both models see equally sharp photos.
+The first `add-model` downloads the model, about 1.5 GB, and then every photo again. You can stop it and run it again to carry on. If you built your photos with `--size 256`, use the same here, so that both models see equally sharp photos.
 
 The blind test mixes both top 10s and doesn't say which model found what. Mark every photo Yes or No, and both scores appear. `sight score` shows both averages over the same finished searches.
 

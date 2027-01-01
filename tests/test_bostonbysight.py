@@ -35,7 +35,7 @@ def photo(id="1", lng=-71.08, lat=42.35, captured_at=1, heading=0.0, **more):
 
 
 def raw(id, lng=-71.08, lat=42.35, **more):
-    return {"id": id, "geometry": {"coordinates": [lng, lat]}, "thumb_256_url": f"https://files.test/{id}", **more}
+    return {"id": id, "geometry": {"coordinates": [lng, lat]}, "thumb_256_url": f"https://files.test/{id}", "thumb_1024_url": f"https://files.test/{id}", **more}
 
 
 class FakeModel:
@@ -436,17 +436,18 @@ def first_run(monkeypatch, tmp_path):
     def answer(request):
         if request.url.host == "files.test":
             return httpx.Response(200, content=b"mural", request=request)
-        return httpx.Response(run.status, json={"data": run.found, "thumb_256_url": "https://files.test/m"})
+        return httpx.Response(run.status, json={"data": run.found, "thumb_1024_url": "https://files.test/m"})
 
-    torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False))
+    missing = types.SimpleNamespace(is_available=lambda: False)
+    torch = types.SimpleNamespace(cuda=missing, backends=types.SimpleNamespace(mps=missing))
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "open_clip", types.SimpleNamespace(create_model_and_transforms=create))
     monkeypatch.setattr(cli, "Mapillary", lambda token: Mapillary(token, httpx.MockTransport(answer), wait=0))
     return run
 
 
-def save_photos(path="data/photos.db", name=cli.DEFAULT):
-    store = Store(path)
+def save_photos(name=cli.DEFAULT):
+    store = Store(cli.data_file(name))
     store.use_model(name)
     store.add("back-bay", [photo("m")], FakeModel().photos([b"mural"]))
     return store
@@ -459,7 +460,7 @@ def test_without_photos_nothing_loads_and_the_next_command_is_shown(first_run, t
             cli.main(command.split())
         assert first_run.loaded == []
         assert (tmp_path / "data").exists() == (file == "empty")
-        Store("data/photos.db")
+        Store(cli.data_file(cli.DEFAULT))
 
 
 def test_coverage_without_photos_ends_with_the_next_command(first_run, tmp_path, capsys):
@@ -529,8 +530,8 @@ def test_the_page_opens_with_its_models_loaded(first_run, monkeypatch):
 
 def test_a_wrong_model_is_noticed_before_it_loads(first_run):
     save_photos()
-    with pytest.raises(SystemExit, match="made with ViT-B-32"):
-        cli.main(["--model", "other/one", "find", "mural"])
+    with pytest.raises(SystemExit, match="made with PE-Core"):
+        cli.main(["--data", cli.data_file(cli.DEFAULT), "--model", "other/one", "find", "mural"])
     assert first_run.loaded == []
 
 
@@ -859,6 +860,19 @@ def test_only_known_photos_and_proper_marks_are_accepted(site):
     for bad in ({**good, "id": "999"}, {**good, "correct": "yes"}, {**good, "query": ""}, {}, []):
         assert site.post("/api/label", json=bad).status_code == 400
     assert site.post("/api/label", content=json.dumps(good), headers={"Content-Type": "text/plain"}).status_code == 404
+
+
+def test_broken_vectors_are_refused():
+    from bostonbysight.model import _unit
+
+    with pytest.raises(ValueError, match="broken numbers"):
+        _unit(np.array([[1.0, float("nan")]]))
+
+
+def test_each_model_gets_its_own_file():
+    from bostonbysight.cli import data_file
+
+    assert data_file("A/b") == "data/A-b.db" != data_file("A/c")
 
 
 @pytest.mark.parametrize("site", ["two models"], indirect=True)
