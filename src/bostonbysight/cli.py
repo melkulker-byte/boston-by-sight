@@ -13,9 +13,10 @@ from .mapillary import Mapillary, MapillaryError, NoAnswer, Photo, Refused
 from .model import DEFAULT, SECOND, Clip, Model, Unreadable
 from .store import Store
 from .thin import thin
+from .typed import open_env_file, program, quoted
 
 BATCH = 32
-NO_PHOTOS = "There are no photos yet. Start with: sight build back-bay --limit 500"
+FIRST_PHOTOS = "There are no photos yet, so these will be the first. The image model is downloaded once, before the first photo."
 
 
 def token() -> str:
@@ -28,6 +29,17 @@ def token() -> str:
         if key.strip() == "MAPILLARY_TOKEN":
             return value.strip().strip("\"'")
     return ""
+
+
+def mapillary() -> Mapillary:
+    if not (found := token()):
+        raise MapillaryError(f"No Mapillary token found. In the project folder, run:\n  {open_env_file()}\nPaste your token into the file and save it.")
+    return Mapillary(found)
+
+
+def has_photos(path: str) -> bool:
+    """Without leaving an empty file behind when there is none."""
+    return Path(path).exists() and Store(path).has_photos()
 
 
 def show_progress(area: str, verb: str = "checked", things: str = "pieces"):
@@ -168,25 +180,45 @@ def main(argv: list[str] | None = None) -> None:
     commands.add_parser("score", help="show how often the top 10 are right")
     args = parser.parse_args(argv)
 
+    # Everything that was typed before the command belongs in the next one too.
+    sight = program()
+    for option in ("data", "model"):
+        if (value := getattr(args, option)) != parser.get_default(option):
+            sight += f" --{option} {quoted(value)}"
+    first_photos = f"{sight} build back-bay --limit 500"
+
     try:
+        empty = not has_photos(args.data)
+        if empty and args.command in ("add-model", "find", "serve", "score"):
+            sys.exit(f"There are no photos yet. To add the first ones, run: {first_photos}")
         if args.command == "coverage":
             if unknown := set(args.areas) - set(AREAS):
                 parser.error(f"unknown area: {', '.join(sorted(unknown))}")
-            coverage(Mapillary(token()), args.areas or list(AREAS))
+            coverage(mapillary(), args.areas or list(AREAS))
+            if empty:
+                print(f"\nYou have no photos yet. To add the first ones, run: {first_photos}")
         elif args.command == "build":
-            build(Mapillary(token()), Store(args.data), Clip(args.model), args.area, args.limit, f"thumb_{args.size}_url")
+            source = mapillary()
+            if empty:
+                print(FIRST_PHOTOS)
+            if build(source, Store(args.data), Clip(args.model), args.area, args.limit, f"thumb_{args.size}_url"):
+                print(f"To search your photos, run: {sight} serve")
         elif args.command == "build-all":
             from .city import Night
 
-            source = Mapillary(token())
+            source = mapillary()
             source.answers()  # so that a bad token shows before the slow part
-            Night(source, Store(args.data), Clip(args.model), f"thumb_{args.size}_url").run()
+            if empty:
+                print(FIRST_PHOTOS)
+            store, model = Store(args.data), Clip(args.model)
+            night = Night(source, store, model, f"thumb_{args.size}_url", sight=sight)
+            if night.has_work():
+                store.use_model(model.name)
+                model.load()  # now, so that a problem with it shows before anyone goes to bed
+            night.run()
         elif args.command == "add-model":
-            store = Store(args.data)
-            if not store.ids():
-                sys.exit(NO_PHOTOS)
-            add_model(Mapillary(token()), store, Clip(SECOND), f"thumb_{args.size}_url")
-            print("To compare the two models, run: sight serve, then open http://localhost:8000/compare")
+            add_model(mapillary(), Store(args.data), Clip(SECOND), f"thumb_{args.size}_url")
+            print(f"To compare the two models, run: {sight} serve\nThen open http://localhost:8000/compare")
         else:
             from .compare import Comparison
             from .search import Search
@@ -194,14 +226,12 @@ def main(argv: list[str] | None = None) -> None:
             store = Store(args.data)
             model = Clip(args.model)
             search = Search(store, model)
-            if not search.photos:
-                sys.exit(NO_PHOTOS)
             if args.command == "find":
                 for photo in search.find(" ".join(args.words), 10):
                     print(f"{photo['score']:.3f}  https://www.mapillary.com/app/?pKey={photo['id']}")
                 return
-            # Two models are slow to load, so the second one waits until it's needed.
-            comparison = Comparison(store, model, Clip(SECOND)) if store.other_ids(SECOND) else None
+            second = Clip(SECOND)
+            comparison = Comparison(store, model, second) if store.other_ids(SECOND) else None
             if args.command == "score":
                 from .score import report, report_both, score
 
@@ -211,7 +241,12 @@ def main(argv: list[str] | None = None) -> None:
             else:
                 from .server import serve
 
-                serve(search, store, Mapillary(token()), args.port, comparison)
+                source = mapillary()
+                # Loaded before the page opens, so that the first search is quick.
+                model.load()
+                if comparison:
+                    second.load()
+                serve(search, store, source, args.port, comparison)
     except (MapillaryError, ValueError) as error:
         sys.exit(str(error))
     except ImportError as error:

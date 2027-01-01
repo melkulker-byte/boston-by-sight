@@ -1,20 +1,25 @@
 import io
 import json
+import logging
 import sqlite3
+import sys
 import threading
+import types
+import warnings
+from pathlib import Path
 
 import httpx
 import numpy as np
 import pytest
 from PIL import Image
 
-from bostonbysight import city, cli, mapillary
+from bostonbysight import city, cli, mapillary, server, typed
 from bostonbysight.areas import AREAS, pieces, quarters
 from bostonbysight.city import Night
 from bostonbysight.cli import add_model, build, token
 from bostonbysight.compare import Comparison
 from bostonbysight.mapillary import BadToken, Mapillary, MapillaryError, Photo
-from bostonbysight.model import Unreadable, picture
+from bostonbysight.model import Clip, Unreadable, hide_harmless_warnings, picture
 from bostonbysight.score import report, report_both, score
 from bostonbysight.search import Search
 from bostonbysight.server import make_server
@@ -406,6 +411,195 @@ def test_the_morning_summary_mentions_the_blind_test_when_there_is_one(small_cit
     store.add_other(cli.SECOND, ["x"], np.ones((1, 2)))
     small_city.night(store).run()
     assert "sight add-model" in capsys.readouterr().out
+
+
+# The first run
+
+
+@pytest.fixture
+def first_run(monkeypatch, tmp_path):
+    """An empty folder, a city to ask, and a stand-in for the packages that download and load the model."""
+    bin = tmp_path / ".venv" / "bin"
+    bin.mkdir(parents=True)
+    (bin / ("sight.exe" if typed.WINDOWS else "sight")).touch(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(bin))
+    monkeypatch.setenv("MAPILLARY_TOKEN", "t")
+    monkeypatch.setattr(sys, "argv", [str(bin / "sight")])
+
+    run = types.SimpleNamespace(loaded=[], found=[raw("m")], status=200, problem=RuntimeError("no internet for the download"))
+
+    def create(kind, pretrained):
+        run.loaded.append(f"{kind}/{pretrained}")
+        raise run.problem
+
+    def answer(request):
+        if request.url.host == "files.test":
+            return httpx.Response(200, content=b"mural", request=request)
+        return httpx.Response(run.status, json={"data": run.found, "thumb_256_url": "https://files.test/m"})
+
+    torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "open_clip", types.SimpleNamespace(create_model_and_transforms=create))
+    monkeypatch.setattr(cli, "Mapillary", lambda token: Mapillary(token, httpx.MockTransport(answer), wait=0))
+    return run
+
+
+def save_photos(path="data/photos.db", name=cli.DEFAULT):
+    store = Store(path)
+    store.use_model(name)
+    store.add("back-bay", [photo("m")], FakeModel().photos([b"mural"]))
+    return store
+
+
+@pytest.mark.parametrize("command", ["find mural", "serve", "score", "add-model"])
+def test_without_photos_nothing_loads_and_the_next_command_is_shown(first_run, tmp_path, command):
+    for file in ("none", "empty"):
+        with pytest.raises(SystemExit, match="no photos yet.* run: sight build back-bay --limit 500$"):
+            cli.main(command.split())
+        assert first_run.loaded == []
+        assert (tmp_path / "data").exists() == (file == "empty")
+        Store("data/photos.db")
+
+
+def test_coverage_without_photos_ends_with_the_next_command(first_run, tmp_path, capsys):
+    cli.main(["coverage", "back-bay"])
+    assert capsys.readouterr().out.endswith("You have no photos yet. To add the first ones, run: sight build back-bay --limit 500\n")
+    assert first_run.loaded == [] and not (tmp_path / "data").exists()
+    save_photos()
+    cli.main(["coverage", "back-bay"])
+    assert "no photos yet" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", [["build", "back-bay"], ["build-all"]])
+def test_the_token_is_checked_before_the_model_loads(first_run, monkeypatch, command):
+    first_run.status = 401
+    with pytest.raises(SystemExit, match="didn't accept the token"):
+        cli.main(command)
+    monkeypatch.delenv("MAPILLARY_TOKEN")
+    with pytest.raises(SystemExit, match="No Mapillary token found"):
+        cli.main(command)
+    assert first_run.loaded == []
+
+
+def test_build_says_there_are_no_photos_before_the_model_loads(first_run, capsys):
+    first_run.found = []
+    cli.main(["build", "back-bay"])
+    assert "There are no photos yet" in capsys.readouterr().out and first_run.loaded == []
+    first_run.found = [raw("m")]
+    with pytest.raises(RuntimeError, match="no internet"):
+        cli.main(["build", "back-bay"])
+    assert "There are no photos yet" in capsys.readouterr().out and first_run.loaded == [cli.DEFAULT]
+
+
+def test_build_ends_with_the_next_command(first_run, monkeypatch, capsys):
+    monkeypatch.setattr(Clip, "photos", lambda self, files: FakeModel().photos(files))
+    cli.main(["--data", "my photos.db", "build", "back-bay"])
+    assert capsys.readouterr().out.endswith("run: sight --data 'my photos.db' serve\n")
+
+
+def test_build_all_loads_the_model_first_and_only_when_there_is_work(first_run, capsys):
+    # A problem with the model ends the run at once. It isn't taken for a problem with one area.
+    with pytest.raises(RuntimeError, match="no internet"):
+        cli.main(["build-all"])
+    assert first_run.loaded == [cli.DEFAULT]
+    store = save_photos()
+    for area in AREAS:
+        store.save_list(area, [])
+    cli.main(["build-all"])
+    assert "Every area is complete" in capsys.readouterr().out and len(first_run.loaded) == 1
+
+
+def test_add_model_loads_nothing_when_it_has_every_photo(first_run):
+    save_photos().add_other(cli.SECOND, ["m"], np.ones((1, 2)))
+    cli.main(["add-model"])
+    assert first_run.loaded == []
+
+
+def test_the_page_opens_with_its_models_loaded(first_run, monkeypatch):
+    steps = []
+    monkeypatch.setattr(Clip, "load", lambda self: steps.append(self.name))
+    monkeypatch.setattr(server, "serve", lambda *_: steps.append("page"))
+    store = save_photos()
+    cli.main(["serve"])
+    store.add_other(cli.SECOND, ["m"], np.ones((1, 2)))
+    cli.main(["serve"])
+    assert steps == [cli.DEFAULT, "page", cli.DEFAULT, cli.SECOND, "page"]
+
+
+def test_a_wrong_model_is_noticed_before_it_loads(first_run):
+    save_photos()
+    with pytest.raises(SystemExit, match="made with ViT-B-32"):
+        cli.main(["--model", "other/one", "find", "mural"])
+    assert first_run.loaded == []
+
+
+def test_a_mistyped_model_does_not_spoil_an_empty_file():
+    store = Store(":memory:")
+    store.use_model("mistyped")
+    store.use_model("fake")
+    assert store.main_model() == "fake"
+
+
+@pytest.mark.parametrize("problem", [RuntimeError("Model config for 'x' not found"), OSError(28, "No space left on device")])
+def test_real_problems_with_the_model_still_show(first_run, problem):
+    first_run.problem = problem
+    save_photos()
+    with pytest.raises(type(problem)) as shown:
+        cli.main(["find", "mural"])
+    assert shown.value is problem
+
+
+def test_a_missing_package_still_shows(first_run, monkeypatch):
+    monkeypatch.setitem(sys.modules, "open_clip", None)
+    save_photos()
+    with pytest.raises(SystemExit, match="open_clip[^$]*A package is missing"):
+        cli.main(["find", "mural"])
+
+
+def test_only_the_harmless_warnings_are_hidden(monkeypatch, caplog):
+    monkeypatch.delenv("HF_HUB_DISABLE_SYMLINKS_WARNING", raising=False)
+    hide_harmless_warnings()
+    assert cli.os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] == "1"
+    logger = logging.getLogger("huggingface_hub.utils._http")
+    logger.warning("Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN.")
+    logger.warning("'%s' thrown while requesting GET %s", "ConnectError", "https://huggingface.co")
+    logger.error("HTTP Error 503")
+    logging.getLogger("huggingface_hub.file_download").warning("Error while downloading")
+    assert [r.getMessage() for r in caplog.records] == [
+        "'ConnectError' thrown while requesting GET https://huggingface.co", "HTTP Error 503", "Error while downloading"
+    ]
+    with pytest.warns(UserWarning, match="Not enough free disk space"):
+        warnings.warn("Not enough free disk space to download the file.", stacklevel=1)
+
+
+def test_a_warning_setting_of_your_own_is_kept(monkeypatch):
+    monkeypatch.setenv("HF_HUB_DISABLE_SYMLINKS_WARNING", "0")
+    hide_harmless_warnings()
+    assert cli.os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] == "0"
+
+
+def test_the_next_command_matches_how_the_program_was_started(first_run, tmp_path, monkeypatch):
+    with pytest.raises(SystemExit, match="run: sight --data 'my photos.db' --model a/b build back-bay"):
+        cli.main(["--data", "my photos.db", "--model", "a/b", "find", "mural"])
+    monkeypatch.setenv("PATH", "")
+    assert typed.program() == str(Path(".venv/bin/sight"))
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "__main__.py")])
+    monkeypatch.setattr(sys, "executable", str(tmp_path / ".venv" / "bin" / "python"))
+    assert typed.program() == f"{Path('.venv/bin/python')} -m bostonbysight"
+
+
+def test_commands_are_written_for_powershell_on_windows(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(typed, "WINDOWS", True)
+    assert typed.quoted(r"D:\photos\all.db") == r"D:\photos\all.db"
+    assert typed.quoted(r"D:\Melih's photos\all.db") == r"'D:\Melih''s photos\all.db'"
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(sys, "argv", [str(tmp_path.parent / "my sight")])
+    assert typed.program() == "& '" + str(tmp_path.parent / "my sight") + "'"
+    assert typed.open_env_file() == "Copy-Item .env.example .env\n  notepad .env"
+    (tmp_path / ".env").touch()
+    assert typed.open_env_file() == "notepad .env"
 
 
 # Searching
