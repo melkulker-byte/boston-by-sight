@@ -10,7 +10,8 @@ from typing import Protocol
 
 import numpy as np
 
-DEFAULT = "ViT-B-32/laion2b_s34b_b79k"
+DEFAULT = "PE-Core-bigG-14-448/meta"
+AT_ONCE = 8  # photos in the model at one time. More would use a lot of memory with a big model
 
 
 class Model(Protocol):
@@ -29,9 +30,9 @@ class Clip:
         self.name = name
         kind, _, weights = name.partition("/")
         self._torch = torch
-        self._device = "cuda" if torch.cuda.is_available() else "cpu"
+        self._device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
         self._model, _, self._prepare = open_clip.create_model_and_transforms(kind, pretrained=weights)
-        self._model.eval().to(self._device)
+        self._model.eval().to(self._device)  # not half precision: on a Mac it gave broken vectors
         self._tokens = open_clip.get_tokenizer(kind)
 
     def photos(self, files: Sequence[bytes]) -> np.ndarray:
@@ -39,7 +40,11 @@ class Clip:
 
         batch = self._torch.stack([self._prepare(Image.open(io.BytesIO(file)).convert("RGB")) for file in files])
         with self._torch.inference_mode():
-            return _unit(self._model.encode_image(batch.to(self._device)).float().cpu().numpy())
+            parts = [
+                self._model.encode_image(part.to(self._device)).float().cpu().numpy()
+                for part in batch.split(AT_ONCE)
+            ]
+        return _unit(np.concatenate(parts))
 
     def words(self, text: str) -> np.ndarray:
         # CLIP learned from captions, so a sentence that sounds like one works better than a bare word.
@@ -49,4 +54,6 @@ class Clip:
 
 
 def _unit(vectors: np.ndarray) -> np.ndarray:
+    if not np.isfinite(vectors).all():
+        raise ValueError("The model gave broken numbers, so nothing from this batch was saved.")
     return vectors / np.linalg.norm(vectors, axis=-1, keepdims=True)

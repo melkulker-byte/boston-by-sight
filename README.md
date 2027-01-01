@@ -30,12 +30,14 @@ sight build back-bay --limit 500    # download and process photos
 sight serve                         # open the search page at http://localhost:8000
 ```
 
-The first `build` also downloads the model, about 600 MB. You can stop `build` at any time and run it again to carry on.
+The first `build` also downloads the model, about 10 GB. You need a computer with a good graphics chip and plenty of memory (it was set up on a Mac with 32 GB). For a small, fast model, put `--model ViT-B-32/laion2b_s34b_b79k` right after `sight`, every time. Each model keeps its own data file.
+
+You can stop `build` at any time and run it again to carry on.
 
 | Command | What it does |
 | --- | --- |
 | `sight coverage [area ...]` | Counts the photos, the 360 photos, and the ones worth keeping |
-| `sight build AREA` | Adds an area. `--size 1024` uses sharper photos and is slower |
+| `sight build AREA` | Adds an area. `--size 256` downloads smaller photos, which is enough for small models |
 | `sight find WORDS` | Searches without the page |
 | `sight serve` | Opens the search page |
 | `sight score` | Shows how often the top 10 results are right |

@@ -264,3 +264,16 @@ def test_only_known_photos_and_proper_marks_are_accepted(site):
     for bad in ({**good, "id": "999"}, {**good, "correct": "yes"}, {**good, "query": ""}, {}, []):
         assert site.post("/api/label", json=bad).status_code == 400
     assert site.post("/api/label", content=json.dumps(good), headers={"Content-Type": "text/plain"}).status_code == 404
+
+
+def test_broken_vectors_are_refused():
+    from bostonbysight.model import _unit
+
+    with pytest.raises(ValueError, match="broken numbers"):
+        _unit(np.array([[1.0, float("nan")]]))
+
+
+def test_each_model_gets_its_own_file():
+    from bostonbysight.cli import data_file
+
+    assert data_file("A/b") == "data/A-b.db" != data_file("A/c")
