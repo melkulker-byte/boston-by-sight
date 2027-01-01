@@ -9,7 +9,7 @@
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#fff;color:#000;font-family:'Funnel Sans',system-ui,sans-serif}
-button,input{font:inherit;color:inherit}
+button,input,select{font:inherit;color:inherit}
 button{cursor:pointer}
 :focus-visible{outline:3px solid #000;outline-offset:3px}
 header{background:#8fd3ff;padding:28px clamp(16px,3vw,40px) 32px;border-bottom:3px solid #000}
@@ -17,6 +17,9 @@ h1{margin:0 0 20px;font:800 clamp(34px,5.4vw,76px)/.98 'Funnel Display',system-u
 form{display:flex;gap:0;max-width:760px}
 #q{flex:1;min-width:0;height:60px;padding:0 20px;border:3px solid #000;border-radius:0;background:#fff;font-size:21px}
 form button{height:60px;padding:0 26px;border:3px solid #000;border-left:0;background:#000;color:#fff;font-weight:600;font-size:18px}
+.where{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin-top:14px;font-size:17px}
+.where[hidden]{display:none}
+.where select{min-width:0;max-width:100%;height:44px;padding:0 10px;border:3px solid #000;border-radius:0;background:#fff;font-weight:600}
 .try{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;margin-top:14px;font-size:17px}
 .try button{min-height:40px;padding:0;border:0;background:none;text-decoration:underline;text-underline-offset:4px}
 main{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);align-items:start}
@@ -46,12 +49,14 @@ li.on .pic{outline:5px solid #ff4b33;outline-offset:0}
 .pin.on{background:#ff4b33;color:#000;border-color:#000}
 .mode{display:inline-block;margin-top:10px;padding:8px 0;color:inherit;font-size:17px;text-underline-offset:4px}
 @media (max-width:820px){main{grid-template-columns:minmax(0,1fr)}#map{position:relative;grid-row:1;height:44vh;border-left:0;border-bottom:3px solid #000}}
+@media (max-width:420px){.where label{flex-basis:100%}}
 </style>
 </head>
 <body>
 <header>
 <h1>What do you want to see in Boston?</h1>
 <form id="form" role="search"><input id="q" name="q" maxlength="200" autocomplete="off" aria-label="What do you want to see?" placeholder="murals"><button>Search</button></form>
+<div class="where" id="where"><label for="area">Neighborhood</label><select id="area"><option value="">Everywhere</option></select></div>
 <div class="try"><span>Try</span><button type="button">murals</button><button type="button">old brick with ivy</button><button type="button">a street full of trees</button><button type="button">outdoor tables</button></div>
 <a class="mode" id="mode" href="/compare">Blind test: compare two models</a>
 </header>
@@ -66,11 +71,14 @@ const CHECKED = 10; // the search is judged on its top 10
 const blind = location.pathname === '/compare'; // mixes two models' top 10s, so every photo gets a mark
 const address = new URLSearchParams(location.search);
 const like = blind ? null : address.get('like'); // the photo to find more like, instead of words
+let area = (!blind && address.get('area')) || ''; // the neighborhood to search in, or empty for everywhere
 let before = history.state; // where this page was left, after Back, Forward or a reload
 const map = L.map('map').setView([42.3555, -71.07], 13);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(map);
 const pins = L.layerGroup().addTo(map);
-let latest = 0;
+let latest = 0, asked = '';
+
+const inArea = () => area ? '&area=' + encodeURIComponent(area) : ''; // for the end of an address
 
 const make = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
@@ -96,7 +104,7 @@ function card(result, i, query, items, progress) {
   const pic = make('button', { type: 'button', className: 'pic' }, make('img', { src: '/photo/' + encodeURIComponent(result.id), loading: 'lazy', alt: like ? `Result ${i + 1}, like the photo you started from` : `Result ${i + 1} for ${query}` }));
   pic.onclick = () => { show(items, i); map.panTo([result.lat, result.lng]); };
   const row = make('div', { className: 'row' }, make('span', { className: 'credit' }, `${i + 1}. Photo: `, credit(result)));
-  if (blind || (!like && i < CHECKED)) {
+  if (blind || (!like && !area && i < CHECKED)) {
     const buttons = [[true, 'Yes'], [false, 'No']].map(([value, text]) => {
       const button = make('button', { type: 'button', textContent: text });
       button.setAttribute('aria-label', `${text}, photo ${i + 1} ${value ? 'shows' : "doesn't show"} ${query}`);
@@ -114,7 +122,7 @@ function card(result, i, query, items, progress) {
   }
   const li = make('li', {}, pic, row);
   if (!blind) { // in the blind test, one model's idea of "alike" could give away what it found
-    const more = make('a', { className: 'more', href: '/?like=' + encodeURIComponent(result.id), textContent: 'More like this' });
+    const more = make('a', { className: 'more', href: '/?like=' + encodeURIComponent(result.id) + inArea(), textContent: 'More like this' });
     more.setAttribute('aria-label', `More like this, photo ${i + 1}`);
     more.onclick = () => history.replaceState({ y: scrollY, from: result.id }, '');
     li.append(more);
@@ -166,15 +174,19 @@ async function ask(path) {
 async function search(words) {
   const query = words.trim();
   if (!query) { $('note').textContent = 'Type something to look for first.'; $('q').focus(); return; }
-  if (like) { location.href = '/?q=' + encodeURIComponent(query); return; } // a new page, so Back comes here again
-  const data = await ask((blind ? '/api/compare?q=' : '/api/search?q=') + encodeURIComponent(query));
+  if (like) { location.href = '/?q=' + encodeURIComponent(query) + inArea(); return; } // a new page, so Back comes here again
+  asked = query;
+  const data = await ask((blind ? '/api/compare?q=' : '/api/search?q=') + encodeURIComponent(query) + inArea());
   if (!data) return;
   const mine = latest;
-  history.replaceState(before, '', '?q=' + encodeURIComponent(data.query));
+  history.replaceState(before, '', '?q=' + encodeURIComponent(data.query) + inArea());
   const progress = () => {
     if (blind) return blindProgress(data, mine);
+    const among = `The best matches among ${data.total.toLocaleString()} photos`;
+    // The search is judged on its top 10 from everywhere, so a neighborhood's own top 10 isn't marked.
+    if (data.area) { $('note').textContent = `${among} in ${data.area}. To mark photos Yes or No, choose Everywhere.`; return; }
     const top = data.results.slice(0, CHECKED), done = top.filter((r) => r.correct !== null), right = top.filter((r) => r.correct);
-    $('note').textContent = `The best matches among ${data.total.toLocaleString()} photos. ` + (done.length === top.length ? `${right.length} of the top ${top.length} are right.` : `Does each of the top ${top.length} show it? ${done.length} checked.`);
+    $('note').textContent = `${among}. ` + (done.length === top.length ? `${right.length} of the top ${top.length} are right.` : `Does each of the top ${top.length} show it? ${done.length} checked.`);
   };
   draw(data, progress);
   progress();
@@ -182,12 +194,14 @@ async function search(words) {
 }
 
 async function findAlike() {
-  const data = await ask('/api/like?id=' + encodeURIComponent(like));
+  const data = await ask('/api/like?id=' + encodeURIComponent(like) + inArea());
   if (!data) return;
+  history.replaceState(before, '', '?like=' + encodeURIComponent(like) + inArea());
+  const others = data.results.length && data.total - (!area || data.start.area === area ? 1 : 0), where = data.area ? ' in ' + data.area : '';
   const title = make('h2', { tabIndex: -1, textContent: 'More like this photo' });
   $('start').replaceChildren(make('img', { src: '/photo/' + encodeURIComponent(like), alt: 'The photo you started from' }), make('div', {}, title, make('span', { className: 'credit' }, 'Photo: ', credit(data.start))));
   draw(data);
-  $('note').textContent = data.results.length ? `The closest matches among ${(data.total - 1).toLocaleString()} other photos.` : 'There are no other photos to compare it with yet.';
+  $('note').textContent = others ? `The closest matches among ${others.toLocaleString()} other photos${where}.` : `There are no other photos${where} to compare it with yet.`;
   settle(data, title);
 }
 
@@ -218,7 +232,24 @@ function settle(data, title) {
   before = null;
 }
 
+async function showAreas() {
+  const data = await fetch('/api/areas').then((reply) => reply.json()).catch(() => null);
+  if (!data) return;
+  const areas = [{ id: '', name: 'Everywhere', count: data.total }, ...data.areas];
+  if (!areas.some(({ id }) => id === area)) areas.push({ id: area, name: 'Unknown neighborhood', count: 0 });
+  $('area').replaceChildren(...areas.map(({ id, name, count }) => new Option(`${name} (${count.toLocaleString()})`, id, id === area, id === area)));
+}
+
+$('area').onchange = () => {
+  area = $('area').value;
+  const words = $('q').value.trim() || asked;
+  if (like) findAlike();
+  else if (words) search(words);
+  else history.replaceState(history.state, '', area ? '/?' + inArea().slice(1) : '/');
+};
+
 if (!blind) {
+  showAreas();
   history.scrollRestoration = 'manual'; // the browser would scroll before the results are there
   let timer;
   addEventListener('scroll', () => { clearTimeout(timer); timer = setTimeout(() => history.replaceState({ ...history.state, y: scrollY }, ''), 100); });
@@ -227,6 +258,7 @@ if (!blind) {
 $('form').onsubmit = (event) => { event.preventDefault(); search($('q').value); };
 document.querySelectorAll('.try button').forEach((button) => { button.onclick = () => { $('q').value = button.textContent; search(button.textContent); }; });
 if (blind) {
+  $('where').hidden = true; // both models search everywhere
   document.title = 'Blind test - Boston by Sight';
   $('mode').textContent = 'Back to the normal search';
   $('mode').href = '/';
