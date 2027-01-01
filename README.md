@@ -36,6 +36,8 @@ sight serve                         # open the search page at http://localhost:8
 
 The first `build` also downloads the model, about 600 MB. You can stop `build` at any time and run it again to carry on.
 
+With no photos yet, the other commands say so and show what to type next, without downloading the model.
+
 ### The whole city overnight
 
 ```powershell
@@ -101,6 +103,7 @@ In [Immich's tests](https://docs.immich.app/features/searching) SigLIP 2 scored 
 | `thin.py` | Keeps the newest photo for each spot and direction |
 | `model.py` | Turns photos and words into vectors |
 | `compare.py` | Mixes two models' results for the blind test |
+| `typed.py` | Writes the next command the way you type it |
 | `store.py` | Saves vectors, places, marks and the photos still to do in one SQLite file. It doesn't save the photos |
 | `search.py` | Finds the photos closest to some words, or to another photo, everywhere or in one area. This is the simple baseline to beat |
 | `score.py` | Measures the results |

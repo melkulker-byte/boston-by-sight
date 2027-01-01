@@ -42,14 +42,17 @@ class Store:
     def use_model(self, name: str) -> None:
         """Vectors from different models can't be compared, so the photos table only ever holds the main model's."""
         main = self.main_model()
-        if main and main != name:
+        if main and main != name and self.has_photos():
             raise ValueError(f"This data was made with {main}, not {name}. Use another --data file for {name}.")
         with self._db:
-            self._db.execute("insert or ignore into about values ('model', ?)", (name,))
+            self._db.execute("insert or replace into about values ('model', ?)", (name,))
 
     def main_model(self) -> str | None:
         row = self._db.execute("select value from about where key = 'model'").fetchone()
         return row[0] if row else None
+
+    def has_photos(self) -> bool:
+        return self._db.execute("select 1 from photos limit 1").fetchone() is not None
 
     def ids(self) -> set[str]:
         return {row[0] for row in self._db.execute("select id from photos")}

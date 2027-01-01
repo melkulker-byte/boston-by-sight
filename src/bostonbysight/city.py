@@ -22,14 +22,22 @@ WAITS = [1, 2, 5, 10] + [15] * 20  # minutes between tries while Mapillary doesn
 class Night:
     """One run. What is done and what is still to do is in the store, so the next run carries on from there."""
 
-    def __init__(self, source: Mapillary, store: Store, model: Model, thumb: str, sleep: Callable[[float], None] = time.sleep):
+    def __init__(
+        self, source: Mapillary, store: Store, model: Model, thumb: str,
+        sleep: Callable[[float], None] = time.sleep, sight: str = "sight",
+    ):
         self._source, self._store, self._model = source, store, model
-        self._thumb, self._sleep = thumb, sleep
+        self._thumb, self._sleep, self._sight = thumb, sleep, sight
         self._added = 0
         self._failed: set[str] = set()  # photos that didn't work, which the next run tries again
         self._strikes: Counter[str] = Counter()
         self._problems: dict[str, str] = {}
         self._paces: list[float] = []  # seconds per photo, for each batch
+
+    def has_work(self) -> bool:
+        """Whether any area still needs photos, or a new list."""
+        fresh = self._store.to_go(FRESH)
+        return any(fresh.get(area, 1) for area in AREAS)
 
     def run(self) -> None:
         self._store.use_model(self._model.name)
@@ -127,9 +135,9 @@ class Night:
             lines.append("Not finished because of an error. Run the same command again to carry on:")
             lines += [f"  {title(area)}: {problem}" for area, problem in self._problems.items()]
         if self._added:
-            lines.append("To search the new photos, run: sight serve. If it is already open, stop it and start it again.")
+            lines.append(f"To search the new photos, run: {self._sight} serve\nIf it is already open, stop it and start it again.")
             if self._store.other_ids(SECOND):
-                lines.append("The blind test doesn't have the new photos yet. To add them, run: sight add-model")
+                lines.append(f"The blind test doesn't have the new photos yet. To add them, run: {self._sight} add-model")
         return "\n".join(lines)
 
 

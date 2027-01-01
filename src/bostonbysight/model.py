@@ -6,6 +6,8 @@ two of them gives their similarity, from -1 to 1.
 """
 
 import io
+import logging
+import os
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -28,28 +30,50 @@ class Model(Protocol):
 
 
 class Clip:
+    """Loads, and the first time also downloads, the model only when something needs it."""
+
     def __init__(self, name: str = DEFAULT):
+        self.name = name
+        self._model = None
+
+    def load(self) -> None:
+        if self._model is not None:
+            return
+        hide_harmless_warnings()
         import open_clip  # slow to import, so only when needed
         import torch
 
-        self.name = name
-        kind, _, weights = name.partition("/")
+        kind, _, weights = self.name.partition("/")
         self._torch = torch
         self._device = "cuda" if torch.cuda.is_available() else "cpu"
-        self._model, _, self._prepare = open_clip.create_model_and_transforms(kind, pretrained=weights)
-        self._model.eval().to(self._device)
+        model, _, self._prepare = open_clip.create_model_and_transforms(kind, pretrained=weights)
         self._tokens = open_clip.get_tokenizer(kind)
+        self._model = model.eval().to(self._device)
 
     def photos(self, files: Sequence[bytes]) -> np.ndarray:
+        self.load()
         batch = self._torch.stack([self._prepare(picture(file)) for file in files])
         with self._torch.inference_mode():
             return _unit(self._model.encode_image(batch.to(self._device)).float().cpu().numpy())
 
     def words(self, text: str) -> np.ndarray:
+        self.load()
         # Both models learned from captions, so a sentence that sounds like one works better than a bare word.
         tokens = self._tokens([f"a photo of {text}"]).to(self._device)
         with self._torch.inference_mode():
             return _unit(self._model.encode_text(tokens).float().cpu().numpy())[0]
+
+
+def hide_harmless_warnings() -> None:
+    """Hides two notes from Hugging Face, where the models come from. Any other warning or error still shows."""
+    # Without this, Windows gets a long note that the download may take more disk space. It's read during the import.
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    # The other one asks for an account, which these public models don't need. It comes from their server as a log line.
+    logging.getLogger("huggingface_hub.utils._http").addFilter(_not_about_an_account)
+
+
+def _not_about_an_account(record: logging.LogRecord) -> bool:
+    return "sending unauthenticated requests" not in record.getMessage()
 
 
 def picture(file: bytes):
