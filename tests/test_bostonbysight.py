@@ -199,6 +199,15 @@ def test_the_closest_photos_come_first():
     assert len(Search(store, model).find("tree", 1)) == 1
 
 
+def test_more_like_this_skips_only_the_photo_it_started_from():
+    store, model = filled_store()
+    store.add("back-bay", [photo("m2")], model.photos([b"mural"]))
+    search = Search(store, model)
+    assert [r["id"] for r in search.like("m")] == ["m2", "b", "t"]
+    assert [r["id"] for r in search.like("m2")] == ["m", "b", "t"]
+    assert [r["id"] for r in search.like("m2", 1)] == ["m"]
+
+
 def test_an_empty_store_finds_nothing():
     assert Search(Store(":memory:"), FakeModel()).find("mural") == []
 
@@ -388,8 +397,18 @@ def test_the_page_searches_and_remembers_marks(site):
     assert site.get("/api/search", params={"q": "mural"}).json()["results"][0]["correct"] is True
 
 
+def test_more_like_this_says_where_it_started_and_leaves_marks_alone(site):
+    site.post("/api/label", json={"query": "mural", "id": "b", "correct": True})
+    data = site.get("/api/like", params={"id": "t"}).json()
+    assert (data["start"]["id"], data["start"]["creator"], data["total"]) == ("t", "ana", 3)
+    assert [r["id"] for r in data["results"]] == ["b", "m"]
+    assert "correct" not in data["results"][0]
+    for path in ("/api/like?id=999", "/api/like"):
+        assert "isn't among your photos" in site.get(path).json()["problem"]
+
+
 def test_the_page_never_shows_the_token(site):
-    for path in ("/", "/api/search?q=mural", "/photo/m"):
+    for path in ("/", "/api/search?q=mural", "/api/like?id=m", "/photo/m"):
         assert b"secret" not in site.get(path).content
 
 

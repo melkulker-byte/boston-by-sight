@@ -23,7 +23,7 @@ def make_server(
 ) -> ThreadingHTTPServer:
     page = (files("bostonbysight") / "web" / "index.html").read_bytes()
     lock = Lock()  # the model and the database take one request at a time
-    known = {photo["id"] for photo in search.photos}
+    known = {photo["id"]: photo for photo in search.photos}
 
     @lru_cache(maxsize=2000)
     def photo_file(photo_id: str) -> bytes:
@@ -41,6 +41,12 @@ def make_server(
                     marks = store.labels().get(query, {})
                 self._json({"query": query, "total": len(search.photos),
                             "results": [{**r, "correct": marks.get(r["id"])} for r in results]})
+            elif url.path == "/api/like":
+                start = known.get(parse_qs(url.query).get("id", [""])[0])
+                if not start:
+                    return self._json({"problem": "The photo in this address isn't among your photos. Pick something to look for instead."})
+                # No marks here: a mark says whether a photo shows some words, and this search has none.
+                self._json({"start": start, "total": len(search.photos), "results": search.like(start["id"])})
             elif url.path == "/api/compare":
                 query = self._query(url.query)
                 if not comparison:
