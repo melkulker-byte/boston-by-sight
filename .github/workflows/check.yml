@@ -15,5 +15,6 @@ jobs:
         with:
           python-version: '3.12'
       # The tests use a stand-in for the image model, so the large packages aren't needed.
-      - run: pip install httpx numpy pytest setuptools && pip install --no-deps -e .
+      - run: pip install httpx numpy pillow playwright pytest setuptools && pip install --no-deps -e .
+      - run: playwright install --with-deps --only-shell chromium
       - run: pytest
