@@ -1,15 +1,17 @@
 import json
+import sqlite3
 import threading
 
 import httpx
 import numpy as np
 import pytest
 
-from bostonbysight import mapillary
+from bostonbysight import cli, mapillary
 from bostonbysight.areas import AREAS, pieces, quarters
-from bostonbysight.cli import build, token
+from bostonbysight.cli import add_model, build, token
+from bostonbysight.compare import Comparison
 from bostonbysight.mapillary import Mapillary, MapillaryError, Photo
-from bostonbysight.score import report, score
+from bostonbysight.score import report, report_both, score
 from bostonbysight.search import Search
 from bostonbysight.server import make_server
 from bostonbysight.store import Store
@@ -38,6 +40,16 @@ class FakeModel:
 
     def words(self, text):
         return np.array(self.vectors[text], np.float32)
+
+
+class NewerModel(FakeModel):
+    """Sees the same files, but with longer vectors, and takes trees for murals."""
+
+    name = "newer"
+    vectors = {"mural": [0.0, 1.0, 0.0], "tree": [1.0, 0.0, 0.0], "both": [0.6, 0.8, 0.0]}
+
+    def words(self, text):
+        return np.array({"mural": [1.0, 0.0, 0.0], "tree": [0.0, 1.0, 0.0]}[text], np.float32)
 
 
 def filled_store():
@@ -222,19 +234,144 @@ def test_a_mark_can_be_changed_and_removed():
     assert store.labels() == {}
 
 
+# The blind test
+
+
+def two_models(count=12, swapped=False):
+    """Half murals, half trees, so that each model fills its top 10 in a different order."""
+    store, first, second = Store(":memory:"), FakeModel(), NewerModel()
+    if swapped:
+        first, second = second, first
+    files = [b"mural" if i < count // 2 else b"tree" for i in range(count)]
+    photos = [photo(f"p{i}") for i in range(count)]
+    store.use_model(first.name)
+    store.add("back-bay", photos, first.photos(files))
+    store.add_other(second.name, [p.id for p in photos], second.photos(files))
+    return store, first, second
+
+
+def test_both_top_10s_are_mixed_without_saying_which_model_found_what():
+    answer = Comparison(*two_models()).ask("mural", {}, top=4)
+    ids = [r["id"] for r in answer["results"]]
+    assert set(ids) == {"p0", "p1", "p2", "p3", "p6", "p7", "p8", "p9"}
+    assert answer["scores"] is None
+    assert "score" not in answer["results"][0] and "fake" not in json.dumps(answer) and "newer" not in json.dumps(answer)
+    # Swapping the models changes nothing, so the order can't give them away.
+    assert Comparison(*two_models(swapped=True)).ask("mural", {}, top=4) == answer
+
+
+def test_a_photo_both_models_found_is_asked_once_and_counts_for_both():
+    store, first, second = two_models()
+    comparison = Comparison(store, first, second)
+    ids = [r["id"] for r in comparison.ask("mural", {})["results"]]
+    assert sorted(ids) == sorted(f"p{i}" for i in range(12))
+    marks = {id: int(id[1:]) < 6 for id in ids}
+    last = marks.popitem()
+    assert comparison.ask("mural", marks)["scores"] is None
+    scores = comparison.ask("mural", marks | dict([last]))["scores"]
+    assert scores == [{"model": "fake", "right": 6, "shown": 10}, {"model": "newer", "right": 4, "shown": 10}]
+
+
+def test_photos_only_one_model_has_are_left_out():
+    store, first, second = two_models()
+    store.add("back-bay", [photo("new")], first.photos([b"mural"]))
+    comparison = Comparison(store, first, second)
+    assert (comparison.total, comparison.left_out) == (12, 1)
+    assert "new" not in {r["id"] for r in comparison.ask("mural", {})["results"]}
+    assert "1 photos are left out" in report_both(comparison, {})
+
+
+def test_both_averages_cover_the_same_finished_searches():
+    store, first, second = two_models()
+    for i in range(12):
+        store.label("mural", f"p{i}", i < 6)
+    for i in range(6, 12):
+        store.label("tree", f"p{i}", True)
+    text = report_both(Comparison(store, first, second), store.labels())
+    assert "over the same 1 finished searches" in text
+    assert "60% right  fake" in text and "40% right  newer" in text
+    assert "Not finished for both: tree" in text
+
+
+def test_the_second_model_gets_the_same_photos_and_carries_on_where_it_stopped():
+    store, _ = filled_store()
+    asked = []
+
+    def answer(request):
+        id = request.url.path[1:]
+        if request.url.host == "files.test":
+            return httpx.Response(200, content=b"mural", request=request)
+        asked.append(id)
+        if id == "b":
+            return httpx.Response(400, json={"error": {"message": "Object with ID 'b' does not exist"}})
+        return httpx.Response(200, json={"thumb_256_url": f"https://files.test/{id}"})
+
+    source, newer = Mapillary("t", httpx.MockTransport(answer), wait=0), NewerModel()
+    store.add_other("newer", ["m"], newer.photos([b"mural"]))
+    assert add_model(source, store, newer, "thumb_256_url") == 1
+    assert sorted(asked) == ["b", "t"]
+    assert store.other_ids("newer") == {"m", "t"} and store.ids() == {"m", "t", "b"}
+    with pytest.raises(ValueError, match="nothing to compare"):
+        add_model(source, store, FakeModel(), "thumb_256_url")
+
+
+@pytest.mark.parametrize(("status", "words"), [(401, "didn't accept the token"), (503, "isn't answering")])
+def test_adding_a_model_stops_when_nothing_works(status, words, monkeypatch):
+    monkeypatch.setattr(cli, "BATCH", 2)
+    store, _ = filled_store()
+    source = Mapillary("t", httpx.MockTransport(lambda _: httpx.Response(status)), wait=0)
+    with pytest.raises(MapillaryError, match=words):
+        add_model(source, store, NewerModel(), "thumb_256_url")
+
+
+def test_data_from_before_the_blind_test_still_works(tmp_path):
+    path = tmp_path / "photos.db"
+    old = sqlite3.connect(path)
+    old.executescript("""
+        create table photos (
+          id text primary key, area text not null, lng real not null, lat real not null,
+          captured_at integer not null, heading real not null, creator text not null, vector blob not null
+        );
+        create table about (key text primary key, value text not null);
+        create table labels (
+          query text not null, photo_id text not null, correct integer not null, primary key (query, photo_id)
+        );
+        insert into about values ('model', 'fake');
+        insert into labels values ('mural', 'm', 1), ('mural', 't', 0);
+    """)
+    for id, vector in {"m": [1, 0], "t": [0, 1]}.items():
+        row = (id, "back-bay", -71.08, 42.35, 1, 0.0, "ana", np.array(vector, np.float16).tobytes())
+        old.execute("insert into photos values (?, ?, ?, ?, ?, ?, ?, ?)", row)
+    old.commit()
+    old.close()
+
+    store, newer = Store(path), NewerModel()
+    before = Search(store, FakeModel()).find("mural")
+    assert [(r["id"], r["score"]) for r in before] == [("m", 1), ("t", 0)]
+    store.add_other(newer.name, ["m", "t"], newer.photos([b"mural", b"tree"]))
+    assert Search(store, FakeModel()).find("mural") == before
+    scores = Comparison(store, FakeModel(), newer).ask("mural", store.labels()["mural"])["scores"]
+    assert [s["right"] for s in scores] == [1, 1]
+
+
 # The page
 
 
-@pytest.fixture
-def site():
+@pytest.fixture(params=["one model"])
+def site(request):
     store, model = filled_store()
+    comparison = None
+    if request.param == "two models":
+        newer = NewerModel()
+        store.add_other(newer.name, ["m", "t", "b"], newer.photos([b"mural", b"tree", b"both"]))
+        comparison = Comparison(store, model, newer)
 
     def answer(request):
         if request.url.host == "files.test":
             return httpx.Response(200, content=b"jpeg", request=request)
         return httpx.Response(200, json={"thumb_1024_url": "https://files.test/x"})
 
-    server = make_server(Search(store, model), store, Mapillary("secret", httpx.MockTransport(answer)), 0)
+    server = make_server(Search(store, model), store, Mapillary("secret", httpx.MockTransport(answer)), 0, comparison)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}", trust_env=False) as client:
         yield client
@@ -264,3 +401,22 @@ def test_only_known_photos_and_proper_marks_are_accepted(site):
     for bad in ({**good, "id": "999"}, {**good, "correct": "yes"}, {**good, "query": ""}, {}, []):
         assert site.post("/api/label", json=bad).status_code == 400
     assert site.post("/api/label", content=json.dumps(good), headers={"Content-Type": "text/plain"}).status_code == 404
+
+
+@pytest.mark.parametrize("site", ["two models"], indirect=True)
+def test_the_blind_test_page_shows_two_scores_once_every_photo_is_marked(site):
+    assert site.get("/compare").text == site.get("/").text
+    # This mark comes from the normal page's search, and counts here too.
+    site.post("/api/label", json={"query": "mural", "id": "m", "correct": True})
+    data = site.get("/api/compare", params={"q": " Mural "}).json()
+    assert (data["query"], data["total"], data["left_out"], data["scores"]) == ("mural", 3, 0, None)
+    assert {r["id"]: r["correct"] for r in data["results"]} == {"m": True, "t": None, "b": None}
+    for id in ("t", "b"):
+        site.post("/api/label", json={"query": "mural", "id": id, "correct": False})
+    done = site.get("/api/compare", params={"q": "mural"}).json()
+    assert [r["id"] for r in done["results"]] == [r["id"] for r in data["results"]]
+    assert [(s["model"], s["right"], s["shown"]) for s in done["scores"]] == [("fake", 1, 3), ("newer", 1, 3)]
+
+
+def test_the_blind_test_says_what_to_do_without_a_second_model(site):
+    assert "sight add-model" in site.get("/api/compare", params={"q": "mural"}).json()["problem"]

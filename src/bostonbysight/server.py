@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from .compare import Comparison
 from .mapillary import Mapillary, MapillaryError
 from .search import Search
 from .store import Store
@@ -17,7 +18,9 @@ from .store import Store
 MAX_QUERY = 200
 
 
-def make_server(search: Search, store: Store, source: Mapillary, port: int) -> ThreadingHTTPServer:
+def make_server(
+    search: Search, store: Store, source: Mapillary, port: int, comparison: Comparison | None = None
+) -> ThreadingHTTPServer:
     page = (files("bostonbysight") / "web" / "index.html").read_bytes()
     lock = Lock()  # the model and the database take one request at a time
     known = {photo["id"] for photo in search.photos}
@@ -29,15 +32,22 @@ def make_server(search: Search, store: Store, source: Mapillary, port: int) -> T
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             url = urlsplit(self.path)
-            if url.path == "/":
+            if url.path in ("/", "/compare"):
                 self._send(page, "text/html; charset=utf-8")
             elif url.path == "/api/search":
-                query = " ".join(parse_qs(url.query).get("q", [""])[0].split())[:MAX_QUERY].lower()
+                query = self._query(url.query)
                 with lock:
                     results = search.find(query) if query else []
                     marks = store.labels().get(query, {})
                 self._json({"query": query, "total": len(search.photos),
                             "results": [{**r, "correct": marks.get(r["id"])} for r in results]})
+            elif url.path == "/api/compare":
+                query = self._query(url.query)
+                if not comparison:
+                    return self._json({"problem": "The second model isn't here yet. Stop the program, run: sight add-model, then start it again."})
+                with lock:
+                    answer = comparison.ask(query, store.labels().get(query, {})) if query else {"results": [], "scores": None}
+                self._json({"query": query, "total": comparison.total, "left_out": comparison.left_out, **answer})
             elif url.path.startswith("/photo/") and (photo_id := url.path.removeprefix("/photo/")) in known:
                 try:
                     self._send(photo_file(photo_id), "image/jpeg", cache=True)
@@ -61,6 +71,9 @@ def make_server(search: Search, store: Store, source: Mapillary, port: int) -> T
                 store.label(query, photo_id, correct)
             self._json({"ok": True})
 
+        def _query(self, text: str) -> str:
+            return " ".join(parse_qs(text).get("q", [""])[0].split())[:MAX_QUERY].lower()
+
         def _json(self, value: object) -> None:
             self._send(json.dumps(value).encode(), "application/json")
 
@@ -78,7 +91,9 @@ def make_server(search: Search, store: Store, source: Mapillary, port: int) -> T
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
-def serve(search: Search, store: Store, source: Mapillary, port: int) -> None:
-    server = make_server(search, store, source, port)
+def serve(search: Search, store: Store, source: Mapillary, port: int, comparison: Comparison | None = None) -> None:
+    server = make_server(search, store, source, port, comparison)
     print(f"{len(search.photos):,} photos ready. Open http://localhost:{port} (Ctrl+C to stop)", flush=True)
+    if comparison:
+        print(f"The blind test is at http://localhost:{port}/compare", flush=True)
     server.serve_forever()

@@ -22,6 +22,10 @@ form button{height:60px;padding:0 26px;border:3px solid #000;border-left:0;backg
 main{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);align-items:start}
 #left{padding:22px clamp(16px,3vw,40px) 48px}
 #note{margin:0 0 18px;min-height:27px;font-size:18px}
+#scores{display:grid;grid-template-columns:1fr 1fr;gap:12px;max-width:760px;scroll-margin:22px}
+#scores p{margin:0 0 26px;padding:14px 16px;border:3px solid #000;background:#8fd3ff;font-size:18px}
+#scores strong{display:block;font:800 clamp(28px,4vw,44px)/1.1 'Funnel Display',system-ui,sans-serif;letter-spacing:-.03em}
+#scores small{display:block;font-size:14px;overflow-wrap:anywhere}
 #results{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:26px 18px;margin:0;padding:0;list-style:none}
 .pic{display:block;width:100%;padding:0;border:0;background:#e9e9e9}
 .pic img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover}
@@ -34,6 +38,7 @@ li.on .pic{outline:5px solid #ff4b33;outline-offset:0}
 #map{position:sticky;top:0;height:100vh;border-left:3px solid #000;background:#eee;z-index:0}
 .pin{display:grid;place-items:center;border:2px solid #fff;border-radius:50%;background:#2a0f8a;color:#fff;font:600 13px 'Funnel Sans',system-ui,sans-serif}
 .pin.on{background:#ff4b33;color:#000;border-color:#000}
+.mode{display:inline-block;margin-top:10px;padding:8px 0;color:inherit;font-size:17px;text-underline-offset:4px}
 @media (max-width:820px){main{grid-template-columns:minmax(0,1fr)}#map{position:relative;grid-row:1;height:44vh;border-left:0;border-bottom:3px solid #000}}
 </style>
 </head>
@@ -42,15 +47,17 @@ li.on .pic{outline:5px solid #ff4b33;outline-offset:0}
 <h1>What do you want to see in Boston?</h1>
 <form id="form" role="search"><input id="q" name="q" maxlength="200" autocomplete="off" aria-label="What do you want to see?" placeholder="murals"><button>Search</button></form>
 <div class="try"><span>Try</span><button type="button">murals</button><button type="button">old brick with ivy</button><button type="button">a street full of trees</button><button type="button">outdoor tables</button></div>
+<a class="mode" id="mode" href="/compare">Blind test: compare two models</a>
 </header>
 <main>
-<section id="left" aria-label="Results"><p id="note" aria-live="polite">Pick something to look for.</p><ol id="results"></ol></section>
+<section id="left" aria-label="Results"><p id="note" aria-live="polite">Pick something to look for.</p><div id="scores" aria-live="polite"></div><ol id="results"></ol></section>
 <div id="map" role="region" aria-label="Map of the results"></div>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const CHECKED = 10; // the search is judged on its top 10
+const blind = location.pathname === '/compare'; // mixes two models' top 10s, so every photo gets a mark
 const map = L.map('map').setView([42.3555, -71.07], 13);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(map);
 const pins = L.layerGroup().addTo(map);
@@ -77,7 +84,7 @@ function card(result, i, query, items, progress) {
   const pic = make('button', { type: 'button', className: 'pic' }, make('img', { src: '/photo/' + encodeURIComponent(result.id), loading: 'lazy', alt: `Result ${i + 1} for ${query}` }));
   pic.onclick = () => { show(items, i); map.panTo([result.lat, result.lng]); };
   const row = make('div', { className: 'row' }, make('span', { className: 'credit' }, `${i + 1}. Photo: `, link));
-  if (i < CHECKED) {
+  if (blind || i < CHECKED) {
     const buttons = [[true, 'Yes'], [false, 'No']].map(([value, text]) => {
       const button = make('button', { type: 'button', textContent: text });
       button.setAttribute('aria-label', `${text}, photo ${i + 1} ${value ? 'shows' : "doesn't show"} ${query}`);
@@ -96,14 +103,38 @@ function card(result, i, query, items, progress) {
   return make('li', {}, pic, row);
 }
 
+function showScores(scores) {
+  $('scores').replaceChildren(...(scores || []).map((score, i) => make('p', {}, i ? 'Newer model' : "Today's model", make('strong', { textContent: `${score.right} of ${score.shown} right` }), make('small', { textContent: score.model }))));
+}
+
+async function blindProgress(data, mine) {
+  const count = data.results.length, done = data.results.filter((r) => r.correct !== null).length;
+  const leftOut = data.left_out ? ` Only the ${data.total.toLocaleString()} photos both models have are compared. ${data.left_out.toLocaleString()} are left out.` : '';
+  $('note').textContent = (done === count ? `All ${count} photos are marked.` : `Two models, ${count} photos, mixed. Does each one show it? ${done} checked. Both scores come after the last one.`) + leftOut;
+  let scores = data.scores;
+  data.scores = null; // the next mark changes them
+  const turn = data.turn = (data.turn || 0) + 1;
+  if (done < count) return showScores();
+  if (!scores) {
+    const fresh = await fetch('/api/compare?q=' + encodeURIComponent(data.query)).then((reply) => reply.json()).catch(() => null);
+    if (mine !== latest || turn !== data.turn) return;
+    scores = fresh?.scores;
+    if (!scores) $('note').textContent = "The scores didn't load. Check that the program is still running, then search again.";
+  }
+  const isNew = !$('scores').childElementCount;
+  showScores(scores);
+  if (isNew) $('scores').scrollIntoView({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+}
+
 async function search(words) {
   const query = words.trim();
   if (!query) { $('note').textContent = 'Type something to look for first.'; $('q').focus(); return; }
   const mine = ++latest;
   $('note').textContent = 'Looking...';
+  showScores();
   let data;
   try {
-    const reply = await fetch('/api/search?q=' + encodeURIComponent(query));
+    const reply = await fetch((blind ? '/api/compare?q=' : '/api/search?q=') + encodeURIComponent(query));
     if (!reply.ok) throw new Error();
     data = await reply.json();
   } catch {
@@ -111,9 +142,11 @@ async function search(words) {
     return;
   }
   if (mine !== latest) return; // a newer search has started
+  if (data.problem) { $('note').textContent = data.problem; return; }
   history.replaceState(null, '', '?q=' + encodeURIComponent(data.query));
   const items = [];
   const progress = () => {
+    if (blind) return blindProgress(data, mine);
     const top = data.results.slice(0, CHECKED), done = top.filter((r) => r.correct !== null), right = top.filter((r) => r.correct);
     $('note').textContent = `The best matches among ${data.total.toLocaleString()} photos. ` + (done.length === top.length ? `${right.length} of the top ${top.length} are right.` : `Does each of the top ${top.length} show it? ${done.length} checked.`);
   };
@@ -130,6 +163,12 @@ async function search(words) {
 
 $('form').onsubmit = (event) => { event.preventDefault(); search($('q').value); };
 document.querySelectorAll('.try button').forEach((button) => { button.onclick = () => { $('q').value = button.textContent; search(button.textContent); }; });
+if (blind) {
+  document.title = 'Blind test - Boston by Sight';
+  $('mode').textContent = 'Back to the normal search';
+  $('mode').href = '/';
+  $('note').textContent = "Two models look for the same thing. You see both top 10s mixed, without knowing which model found what. Pick something to look for.";
+}
 const first = new URLSearchParams(location.search).get('q');
 if (first) { $('q').value = first; search(first); }
 </script>

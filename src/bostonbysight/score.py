@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from .compare import Comparison
 from .search import Search
 
 
@@ -38,4 +39,22 @@ def report(results: list[QueryScore], top: int = 10) -> str:
         lines.append(f"\nAverage over {len(done)} finished searches: {average:.0%} of the top {top} are right")
     else:
         lines.append("\nNo search is fully checked yet. Mark all of its top 10 as right or wrong on the page.")
+    return "\n".join(lines)
+
+
+def report_both(comparison: Comparison, labels: dict[str, dict[str, bool]]) -> str:
+    """Both models' averages over the same searches, so neither is helped by an easier set."""
+    pairs = list(zip(*(score(side, labels) for side in comparison.sides), strict=True))
+    done = [pair for pair in pairs if all(r.complete for r in pair)]
+    lines = [f"Blind test, over the {comparison.total:,} photos both models have"]
+    if comparison.left_out:
+        lines.append(f"{comparison.left_out:,} photos are left out, because only the main model has them. To try adding them, run: sight add-model")
+    if done:
+        lines.append(f"Average over the same {len(done)} finished searches:")
+        for name, results in zip(comparison.names, zip(*done, strict=True), strict=True):
+            lines.append(f"  {sum(r.correct / r.shown for r in results) / len(done):.0%} right  {name}")
+    else:
+        lines.append("No search is finished for both models yet. Mark every photo of one on the blind test page.")
+    if unfinished := [first.query for first, second in pairs if not (first.complete and second.complete)]:
+        lines.append(f"Not finished for both: {', '.join(unfinished)}")
     return "\n".join(lines)

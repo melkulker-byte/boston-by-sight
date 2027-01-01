@@ -1,7 +1,8 @@
 """Turns photos and words into vectors that can be compared with each other.
 
-The model is CLIP. It learned from pictures and their captions, so a photo of a mural and the word "mural" get
-similar vectors. Every vector has length 1, so multiplying two of them gives their similarity, from -1 to 1.
+The main model is CLIP, and the blind test compares it with the newer SigLIP 2. Both learned from pictures and their
+captions, so a photo of a mural and the word "mural" get similar vectors. Every vector has length 1, so multiplying
+two of them gives their similarity, from -1 to 1.
 """
 
 import io
@@ -11,6 +12,7 @@ from typing import Protocol
 import numpy as np
 
 DEFAULT = "ViT-B-32/laion2b_s34b_b79k"
+SECOND = "ViT-B-16-SigLIP2/webli"
 
 
 class Model(Protocol):
@@ -42,7 +44,7 @@ class Clip:
             return _unit(self._model.encode_image(batch.to(self._device)).float().cpu().numpy())
 
     def words(self, text: str) -> np.ndarray:
-        # CLIP learned from captions, so a sentence that sounds like one works better than a bare word.
+        # Both models learned from captions, so a sentence that sounds like one works better than a bare word.
         tokens = self._tokens([f"a photo of {text}"]).to(self._device)
         with self._torch.inference_mode():
             return _unit(self._model.encode_text(tokens).float().cpu().numpy())[0]

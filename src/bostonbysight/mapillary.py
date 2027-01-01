@@ -26,6 +26,10 @@ class NoAnswer(MapillaryError):
     """Mapillary couldn't answer. For a box, that most likely means it holds too many photos."""
 
 
+class Refused(MapillaryError):
+    """Mapillary said no to this one request. For a single photo, that most likely means it was deleted."""
+
+
 @dataclass(frozen=True)
 class Photo:
     id: str
@@ -139,7 +143,7 @@ class Mapillary:
                 if response.status_code in (401, 403) or "access token" in error.lower():
                     raise MapillaryError("Mapillary didn't accept the token. Check MAPILLARY_TOKEN in .env.")
                 if response.status_code == 400:
-                    raise MapillaryError(f"Mapillary refused the request: {error or 'it gave no reason'}")
+                    raise Refused(f"Mapillary refused the request: {error or 'it gave no reason'}")
             if response.status_code == 429 or response.status_code >= 500:
                 problem = f"error {response.status_code}"
                 continue
